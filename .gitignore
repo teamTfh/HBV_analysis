@@ -3,3 +3,19 @@
 .RData
 .Ruserdata
 .DS_Store
+
+# Large omics / flow binaries & HPC staging
+*.rds
+*.RDS
+*.qs
+*.qs2
+*.fcs
+*.h5
+*.h5ad
+*.loom
+data/scrna_raw/
+
+# Logs & temporary files
+omnipathr-log/
+*.tmp
+~$*
