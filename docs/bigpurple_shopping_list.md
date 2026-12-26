@@ -4,26 +4,29 @@
 
 ---
 
-## 1. Known BigPurple Directories (from `ES_HepB/20260528_hbv_pipeline.R`)
+## 1. Known HPC Directories (Updated Dec 2026 — `ultraviolet-ln3`)
 
-- Primary shared directory: `/gpfs/data/heratilab/SharedData/cellranger_hbv/`
-- Objects subdirectory: `/gpfs/data/heratilab/SharedData/cellranger_hbv/objects/`
+- Primary HBV shared directory: `/gpfs/data/heratilab/SharedData/HBV/`
+- CellRanger HBV directory (contains LN objects + `analysis/`, `objects/`, `resources/`): `/gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/`
 - LN B-cell outs (reference only): `/gpfs/data/heratilab/HBV_LN_Bx/outs/`
 - Elisabeth's scratch (check quickly in case TNF pilot or VDJ CSVs sit there — note scratch may expire): `/gpfs/scratch/es3967/`
 
 ---
 
-## 2. Step A — Run This Discovery Command on BigPurple First
+## 2. Step A — Run This Discovery Command on HPC First
 
-SSH into BigPurple and run this read-only snippet to print the exact folder layout and sizes before copying anything:
+On `ultraviolet-ln3`, run this read-only snippet to locate the raw CellRanger matrices, Souporcell TSVs, VDJ CSVs, and manifests:
 
 ```bash
-ls -lh /gpfs/data/heratilab/SharedData/cellranger_hbv/
-find /gpfs/data/heratilab/SharedData/cellranger_hbv -maxdepth 3 \
-  \( -name "*filtered_feature_bc_matrix*" -o -name "*clusters.tsv" -o -name "*filtered_contig_annotations*.csv" -o -name "*sample*table*.csv" -o -name "*metadata*.xlsx" \) \
-  -ls
-# Also check if TNF pilot resequenced (2025-02-20) lives elsewhere under heratilab or scratch:
-find /gpfs/data/heratilab /gpfs/scratch/es3967 -maxdepth 3 -iname "*tnf*" 2>/dev/null
+ls -lh /gpfs/data/heratilab/SharedData/HBV/
+ls -lh /gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/analysis/ /gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/objects/ 2>/dev/null
+
+find /gpfs/data/heratilab/SharedData/HBV /gpfs/data/heratilab/HBV_LN_Bx /gpfs/scratch/es3967 -maxdepth 4 \
+  \( -name "*filtered_feature_bc_matrix*" -o -name "*clusters*.tsv" -o -name "*filtered_contig_annotations*.csv" -o -name "*sample*table*.csv" -o -name "*sample_set*.csv" -o -iname "*tnf*pilot*" \) \
+  2>/dev/null | sort
+
+# Quick check for peripheral scRNAseq folders named HBV1/HBV2/HBV3/GEMX/HT:
+find /gpfs/data/heratilab -maxdepth 4 \( -iname "*HBV1*" -o -iname "*HBV2*" -o -iname "*HBV3*" -o -iname "*GEMX*" \) 2>/dev/null | sort
 ```
 
 ---
