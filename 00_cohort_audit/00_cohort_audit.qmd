@@ -1,3 +1,29 @@
+---
+title: "00 — HBV Vaccine Cohort Inventory Audit"
+format:
+  html:
+    toc: true
+    code-fold: false
+params:
+  hub_dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
+  hbv_root: "E:/HBV vaccine"
+editor: visual
+---
+
+## Overview
+
+Reconciles participant IDs across all three study arms (`HBVnaive-Alum`, `HBVnaive-CpG`, `HBVimmune-Alum`) and all locally available modalities:
+
+- Master serology / metadata (`elisa_mergeMeta_with_offsetVisitDates.rds`)
+- Chaotropic avidity (`2M`/`4M`)
+- Baseline Olink proteomics (`PRL_HC_1849_Extended_Report.csv`, 48 assays)
+- HLA-DRB1 typing (`HLAtyping_table.tsv` + `DRB1_summary.tsv`)
+- Ex vivo flow phenotyping & MHC-II tetramers (`20260320Pheno_cleandata_table_xy.xls`)
+- B-cell OMIQ phenotyping (`20260311_bcells_pheno_pbs_omiq.xlsx`)
+- AIM flow cytometry (`FLOW/AIM new` & `FLOW/AIM wk1 20250425-0513`)
+- Documented scRNAseq lane membership (pending BigPurple download; see `docs/bigpurple_shopping_list.md`)
+
+```{r audit-functions}
 # ==============================================================================
 # 00_cohort_inventory_audit.R
 # Master Participant x Modality Coverage Audit for the NYU HBV Vaccine Study
@@ -589,6 +615,25 @@ run_cohort_audit <- function(
   invisible(res)
 }
 
-if (sys.nframe() == 0) {
-  run_cohort_audit()
-}
+```
+
+## Run Audit
+
+```{r run-audit}
+audit_res <- run_cohort_audit(
+  hub_dir = params$hub_dir,
+  hbv_root = params$hbv_root
+)
+```
+
+## Coverage Summary by Study Arm
+
+```{r summary-table}
+knitr::kable(audit_res$summary_by_arm)
+```
+
+## Data-Hygiene Flags
+
+```{r flags-table}
+knitr::kable(audit_res$flags)
+```
