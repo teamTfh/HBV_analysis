@@ -13,20 +13,52 @@
 
 ---
 
-## 2. Step A — Run This Discovery Command on HPC First
+## 2. Step A — Bundle Lightweight Inputs Into One Tarball on `ultraviolet-ln3`
 
-On `ultraviolet-ln3`, run this read-only snippet to locate the raw CellRanger matrices, Souporcell TSVs, VDJ CSVs, and manifests:
+All required post-CellRanger matrices (`*.tsv.gz`, `*.mtx.gz`), VDJ contig CSVs, and `HTO_taglist.csv` live in **`/gpfs/data/heratilab/SharedData/HBV/geo/geo/`**.
+All Souporcell `*_clusters.tsv` files live in **`/gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/`**.
+
+Run this on `ultraviolet-ln3` to pack **only the tiny matrix / SNP / VDJ / manifest files** (no FASTQs, no BAMs, no 5 GB `.rds` objects) into one archive:
 
 ```bash
-ls -lh /gpfs/data/heratilab/SharedData/HBV/
-ls -lh /gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/analysis/ /gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/objects/ 2>/dev/null
+mkdir -p ~/hbv_bundle/{geo_matrices_vdj,souporcell,manifests}
 
-find /gpfs/data/heratilab/SharedData/HBV /gpfs/data/heratilab/HBV_LN_Bx /gpfs/scratch/es3967 -maxdepth 4 \
-  \( -name "*filtered_feature_bc_matrix*" -o -name "*clusters*.tsv" -o -name "*filtered_contig_annotations*.csv" -o -name "*sample*table*.csv" -o -name "*sample_set*.csv" -o -iname "*tnf*pilot*" \) \
-  2>/dev/null | sort
+# 1. Copy Priority 1 + optional LN/BCR matrices, VDJ CSVs, and HTO taglist
+cp /gpfs/data/heratilab/SharedData/HBV/geo/geo/*_{barcodes.tsv.gz,features.tsv.gz,matrix.mtx.gz} ~/hbv_bundle/geo_matrices_vdj/
+cp /gpfs/data/heratilab/SharedData/HBV/geo/geo/*_filtered_contig_annotations.csv ~/hbv_bundle/geo_matrices_vdj/
+cp /gpfs/data/heratilab/SharedData/HBV/geo/geo/HTO_taglist.csv ~/hbv_bundle/manifests/
 
-# Quick check for peripheral scRNAseq folders named HBV1/HBV2/HBV3/GEMX/HT:
-find /gpfs/data/heratilab -maxdepth 4 \( -iname "*HBV1*" -o -iname "*HBV2*" -o -iname "*HBV3*" -o -iname "*GEMX*" \) 2>/dev/null | sort
+# 2. Copy Souporcell cluster calls (rename FACS/MACS so filenames stay unique)
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_FACS/clusters.tsv ~/hbv_bundle/souporcell/FACS_clusters.tsv
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_MACS/clusters.tsv ~/hbv_bundle/souporcell/MACS_clusters.tsv
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV1_GEMX_T_re/HBV1_GEMX_T_re_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV1_HT_T_re/HBV1_HT_T_re_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV2_T_re/HBV2_T_re_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV1_LN_re/HBV1_LN_re_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/HBV2_LN_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV3_LN/HBV3_LN_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV3_ON/HBV3_ON_clusters.tsv ~/hbv_bundle/souporcell/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/souporcell_HBV3_DT/HBV3_DT_clusters.tsv ~/hbv_bundle/souporcell/
+
+# 3. Copy manifests & notes (plus small reference tables)
+cp /gpfs/data/heratilab/SharedData/HBV/geo/202605_hbv.xlsx ~/hbv_bundle/manifests/
+cp /gpfs/data/heratilab/SharedData/HBV/single_cell_data/SNPs/NoteToSelf.txt ~/hbv_bundle/manifests/SNPs_NoteToSelf.txt
+cp /gpfs/data/heratilab/SharedData/HBV/HepB/NoteToSelf.txt ~/hbv_bundle/manifests/HepB_NoteToSelf.txt
+cp "/gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/objects/AIM objects/hbv_sample_set.csv" ~/hbv_bundle/manifests/
+cp "/gpfs/data/heratilab/SharedData/HBV/cellranger_hbv/objects/AIM objects/pseudobulk_20250930final_RNAcounts.csv" ~/hbv_bundle/manifests/
+cp /gpfs/data/heratilab/SharedData/HBV/hepb_lymph_node/analysis_han/outs/20260324_tcrb_lymphnodeAIM_overlap_counts.csv ~/hbv_bundle/manifests/
+cp /gpfs/data/heratilab/SharedData/HBV/HBV_file_schematic.pptx ~/hbv_bundle/manifests/
+
+# 4. Pack & check size
+tar -czf ~/hbv_pbmc_scrna_inputs.tar.gz -C ~/hbv_bundle .
+ls -lh ~/hbv_pbmc_scrna_inputs.tar.gz
+```
+
+Then from **Windows PowerShell** (replace `<hpc-host>` with your SSH alias/hostname):
+
+```powershell
+scp heratr01@<hpc-host>:~/hbv_pbmc_scrna_inputs.tar.gz "E:\HBV vaccine\R analysis\HBV_analysis_complete\data\scrna_raw\"
+tar -xzf "E:\HBV vaccine\R analysis\HBV_analysis_complete\data\scrna_raw\hbv_pbmc_scrna_inputs.tar.gz" -C "E:\HBV vaccine\R analysis\HBV_analysis_complete\data\scrna_raw\"
 ```
 
 ---
