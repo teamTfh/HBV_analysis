@@ -1,0 +1,821 @@
+---
+title: "05b — Peripheral Blood CD4 / OX40+ AIM scRNA-seq + TCR: Harmony Integration, Pseudobulk DE/Pathways & LN TCRβ Bridge"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    embed-resources: true
+params:
+  hub_dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
+  input_qs2_relpath: "data/05a_pbmc_scrna_qc_clean.qs2"
+  ln_cd4_qs2_relpath: "data/20260921_obj1.clean.qs2"
+  ln_tfh_rds_relpath: "data/20260407_tfh_slingshot.RDS"
+  iedb_csv_relpath: "data/iedb_hepatitis_b_epitopes.csv"
+  ref_overlap_relpath: "data/scrna_raw/manifests/20260324_tcrb_lymphnodeAIM_overlap_counts.csv"
+  save_checkpoints: true
+  out_cd4_qs2_relpath: "data/05b_pbmc_cd4_aim_annotated.qs2"
+  out_cd4_rds_relpath: "data/05b_pbmc_cd4_aim_annotated.rds"
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+## Overview
+
+Phase 2 (`05b`) builds directly on the clean, dual-singlet verified Phase 1 checkpoint (`data/05a_pbmc_scrna_qc_clean.qs2`, **37,417 PBMC cells** across 5 lanes and 17 participants):
+
+1. **5-Lane Batch Integration & Broad Lineage Gating:** Integrates `FACS`, `MACS`, `HBV1_GEMX_T`, `HBV1_HT_T`, and `HBV2_T` with Harmony (excluding clonotypic `TRAV`/`TRBV`/`IGHV` segments from HVGs so individual T-cell clones never drive UMAP geometry) and isolates purified **CD4+ T cells** free of B-cell, myeloid/platelet, NK/$\gamma\delta$, and CD8+ T contaminants.
+2. **CD4 Reclustering & `OX40+` (`TNFRSF4+`) AIM Compartment Resolution:** Separates conventional **`FOXP3-` AIM+ Helper CD4 T cells** (`AIM_Polyfunctional_Th` [`OX40hi 4-1BB+ CD40L+ TNF+ IL2+ IFNG+ MIR155HGhi`] and `AIM_OX40_Activated_Th`) from **`OX40hi FOXP3+` Tregs** (`AIM_OX40_Treg`), which are otherwise conflated by surface-only `OX40+` gating.
+3. **Donor-Level Subset Frequencies & Pseudobulk DE / Pathway Analysis:** Aggregates raw integer counts strictly to **one pseudobulk profile per participant (`participant_id`)** (preventing single-cell pseudoreplication / p-value inflation), testing responder status (`Over100` vs `Under100` and continuous $\log_{10}\text{HBsAb}$), study arm (`HBVnaive-Alum` vs `HBVimmune-Alum`, preserving all 3 `Study.arm` factor levels), and aging (`Age_decade`) with `DESeq2`, `fgsea` (MSigDB Hallmark + curated Tfh/AIM modules), and donor-level VST pathway z-scores.
+4. **Peripheral AIM $\leftrightarrow$ Draining Lymph Node TCR$\beta$ Clonal Bridge:** Bridges peripheral blood CD4 TCR$\beta$ CDR3aa repertoires (including dual-TCR$\beta$ chains) against **(a)** raw post-CellRanger + Souporcell-singlet LN VDJ contigs (`HBV1_LN`, `HBV2_LN`, `HBV3_LN`), **(b)** annotated LN CD4 & Tfh subsets (`Tfh`, `GNG4+` GC-Tfh, `Proliferating`, `Effector memory`, `Treg`), and **(c)** public IEDB Hepatitis B epitope-specific TCR$\beta$ sequences, distinguishing **autologous (same-donor)** vs **public (cross-donor)** sharing.
+
+## 1. Setup & Load Phase 1 Clean Checkpoint
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(SeuratObject)
+  library(harmony)
+  library(qs2)
+  library(DESeq2)
+  library(fgsea)
+  library(msigdbr)
+  library(Matrix)
+  library(tidyverse)
+  library(patchwork)
+  library(ggrepel)
+  library(pheatmap)
+  library(knitr)
+})
+
+source(file.path(params$hub_dir, "05_pbmc_scrnaseq/05a_helpers.R"))
+source(file.path(params$hub_dir, "05_pbmc_scrnaseq/05b_helpers.R"))
+
+pbmc_obj <- qs2::qs_read(file.path(params$hub_dir, params$input_qs2_relpath))
+
+cat(sprintf(
+  "Loaded Phase 1 checkpoint: %d cells | %d participants | Assays: %s\n",
+  ncol(pbmc_obj),
+  n_distinct(pbmc_obj$participant_id),
+  paste(SeuratObject::Assays(pbmc_obj), collapse = ", ")
+))
+cat("Study.arm factor levels:", paste(levels(pbmc_obj$Study.arm), collapse = " | "), "\n")
+```
+
+## 2. 5-Lane Harmony Integration & Broad Lineage Gating
+
+```{r broad-harmony-lineage, fig.width=13, fig.height=5.5}
+DefaultAssay(pbmc_obj) <- "RNA"
+hvgs_broad <- select_clean_hvgs(pbmc_obj, nfeatures = 3000L, exclude_receptor_vdj = TRUE)
+VariableFeatures(pbmc_obj) <- hvgs_broad
+
+pbmc_obj <- ScaleData(pbmc_obj, features = hvgs_broad, verbose = FALSE)
+pbmc_obj <- RunPCA(pbmc_obj, features = hvgs_broad, npcs = 30, verbose = FALSE)
+set.seed(42)
+pbmc_obj <- harmony::RunHarmony(
+  pbmc_obj,
+  group.by.vars = "orig.ident",
+  reduction.use = "pca",
+  dims.use      = 1:25,
+  verbose       = FALSE
+)
+pbmc_obj <- FindNeighbors(pbmc_obj, reduction = "harmony", dims = 1:25, verbose = FALSE)
+pbmc_obj <- FindClusters(pbmc_obj, resolution = 0.5, random.seed = 42, verbose = FALSE)
+pbmc_obj <- RunUMAP(pbmc_obj, reduction = "harmony", dims = 1:25, seed.use = 42, verbose = FALSE)
+
+broad_cls <- classify_broad_pbmc_clusters(pbmc_obj, cluster_col = "seurat_clusters")
+pbmc_obj$broad_lineage  <- broad_cls$cell_lineage
+pbmc_obj$keep_purified_cd4 <- broad_cls$keep_cd4_cells
+
+kable(
+  broad_cls$cluster_summary %>%
+    select(cluster, n_cells, broad_lineage, CD3E, CD4, CD40LG, FOXP3, TNFRSF4, CD8A, CD8B, NKG7, TRDC, MS4A1, CD14, PPBP) %>%
+    mutate(across(where(is.numeric) & !c(n_cells), ~ round(.x, 2))),
+  caption = "Table 1. Broad Harmony Clusters: Rule-Based Lineage Classification & Mean Marker Expression (expm1 scale)"
+)
+
+lane_lin_tbl <- pbmc_obj@meta.data %>%
+  count(orig.ident, broad_lineage, name = "n_cells") %>%
+  pivot_wider(names_from = broad_lineage, values_from = n_cells, values_fill = 0L) %>%
+  mutate(total_cells = rowSums(across(where(is.integer))))
+kable(lane_lin_tbl, caption = "Table 2. Broad Lineage Cell Counts Across All 5 Lanes")
+
+p_b1 <- DimPlot(pbmc_obj, reduction = "umap", group.by = "orig.ident", raster = FALSE) +
+  labs(title = "All QC'd PBMC Cells by 10x Lane (Harmony)") + theme_classic(base_size = 10)
+p_b2 <- DimPlot(pbmc_obj, reduction = "umap", group.by = "broad_lineage", label = TRUE, repel = TRUE, raster = FALSE) +
+  labs(title = "Broad Lineage Gating") + theme_classic(base_size = 10)
+p_b1 | p_b2
+```
+
+```{r broad-dotplot, fig.width=11, fig.height=4.5}
+broad_markers <- c("CD3D", "CD3E", "CD4", "CD40LG", "TNFRSF4", "FOXP3", "CD8A", "CD8B", "NKG7", "GZMB", "TRDC", "NCAM1", "MS4A1", "CD14", "FCGR3A", "PPBP")
+DotPlot(pbmc_obj, features = broad_markers, group.by = "broad_lineage", dot.scale = 6) +
+  RotatedAxis() +
+  scale_color_gradient2(low = "#2166ac", mid = "grey95", high = "#b2182b") +
+  labs(title = "Broad Lineage Marker Verification Across 37,417 Cells", x = NULL, y = NULL)
+```
+
+## 3. Purified CD4 T-Cell Reclustering & `OX40+` (`TNFRSF4+`) AIM Compartment Annotation
+
+```{r cd4-recluster, fig.width=13, fig.height=10}
+cd4_cells <- colnames(pbmc_obj)[pbmc_obj$keep_purified_cd4]
+cat(sprintf(
+  "Purified CD4 T cells retained: %d of %d total PBMC cells (%.1f%%)\n",
+  length(cd4_cells), ncol(pbmc_obj), 100 * length(cd4_cells) / ncol(pbmc_obj)
+))
+
+cd4_obj <- subset(pbmc_obj, cells = cd4_cells)
+rm(pbmc_obj); gc()
+
+DefaultAssay(cd4_obj) <- "RNA"
+hvgs_cd4 <- select_clean_hvgs(cd4_obj, nfeatures = 2500L, exclude_receptor_vdj = TRUE)
+VariableFeatures(cd4_obj) <- hvgs_cd4
+
+cd4_obj <- ScaleData(cd4_obj, features = hvgs_cd4, verbose = FALSE)
+cd4_obj <- RunPCA(cd4_obj, features = hvgs_cd4, npcs = 30, verbose = FALSE)
+set.seed(42)
+cd4_obj <- harmony::RunHarmony(
+  cd4_obj,
+  group.by.vars = "orig.ident",
+  reduction.use = "pca",
+  dims.use      = 1:20,
+  verbose       = FALSE
+)
+cd4_obj <- FindNeighbors(cd4_obj, reduction = "harmony", dims = 1:20, verbose = FALSE)
+cd4_obj <- FindClusters(cd4_obj, resolution = 0.6, random.seed = 42, verbose = FALSE)
+cd4_obj <- RunUMAP(cd4_obj, reduction = "harmony", dims = 1:20, seed.use = 42, verbose = FALSE)
+
+cd4_ann <- annotate_cd4_aim_subclusters(cd4_obj, cluster_col = "seurat_clusters")
+ann_df <- as.data.frame(cd4_ann$cell_annotations)
+rownames(ann_df) <- ann_df$cell_barcode
+ann_df$cell_barcode <- NULL
+cd4_obj <- AddMetaData(cd4_obj, metadata = ann_df[colnames(cd4_obj), , drop = FALSE])
+
+# Re-enforce 3-level Study.arm and 2-level hbsab_over100 factors
+cd4_obj$Study.arm <- factor(as.character(cd4_obj$Study.arm), levels = c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG"))
+cd4_obj$hbsab_over100 <- factor(as.character(cd4_obj$hbsab_over100), levels = c("Over100", "Under100"))
+
+# Add biological module scores for single-cell visualization
+cd4_modules <- list(
+  AIM_Core_Score  = intersect(c("TNFRSF4", "TNFRSF9", "CD40LG", "CD69", "MIR155HG", "TNF", "IL2", "IFNG", "CSF2", "LTA"), rownames(cd4_obj)),
+  cTfh_Help_Score = intersect(c("CXCR5", "PDCD1", "ICOS", "CD40LG", "IL21", "MAF", "BCL6", "TOX2", "SH2D1A", "CD200"), rownames(cd4_obj)),
+  Th1_Eff_Score   = intersect(c("IFNG", "TNF", "TBX21", "CXCR3", "GZMB", "CCL5", "XCL1", "IL2"), rownames(cd4_obj)),
+  Treg_Score      = intersect(c("FOXP3", "IL2RA", "CTLA4", "IKZF2", "TIGIT", "TNFRSF18"), rownames(cd4_obj))
+)
+cd4_obj <- AddModuleScore(cd4_obj, features = cd4_modules, name = "ModTmp_", seed = 42)
+for (idx in seq_along(cd4_modules)) {
+  nm <- names(cd4_modules)[idx]
+  cd4_obj[[nm]] <- cd4_obj[[paste0("ModTmp_", idx)]]
+  cd4_obj[[paste0("ModTmp_", idx)]] <- NULL
+}
+
+kable(
+  cd4_ann$cluster_summary %>%
+    select(cluster, n_cells, cd4_compartment, TNFRSF4, TNFRSF9, CD40LG, TNF, IL2, IFNG, MIR155HG, FOXP3, IL2RA, CTLA4, CXCR5, PDCD1, ICOS, CCR7, SELL, TCF7, MKI67) %>%
+    mutate(across(where(is.numeric) & !c(n_cells), ~ round(.x, 2))),
+  caption = "Table 3. Reclustered PBMC CD4 Subclusters & OX40+/AIM Compartment Annotation (Mean expm1 Expression)"
+)
+
+comp_palette <- c(
+  "AIM_Polyfunctional_Th"       = "#d73027",
+  "AIM_OX40_Activated_Th"       = "#fc8d59",
+  "AIM_OX40_Treg"               = "#762a83",
+  "Early_Activated_CD4"         = "#fee090",
+  "Resting_Treg"                = "#af8dc3",
+  "Proliferating_CD4"           = "#1b7837",
+  "Resting_Effector_Memory_CD4" = "#74add1",
+  "Naive_TCM_CD4"               = "#4575b4"
+)
+
+p_c1 <- DimPlot(cd4_obj, reduction = "umap", group.by = "cd4_compartment", cols = comp_palette, label = TRUE, repel = TRUE, label.size = 3.2, raster = FALSE) +
+  labs(title = "CD4 T-Cell Compartments (AIM Th vs OX40+ Treg vs Resting)") + theme_classic(base_size = 10)
+p_c2 <- DimPlot(cd4_obj, reduction = "umap", group.by = "seurat_clusters", label = TRUE, raster = FALSE) +
+  NoLegend() + labs(title = "Harmony CD4 Subclusters (res = 0.6)") + theme_classic(base_size = 10)
+p_c3 <- DimPlot(cd4_obj, reduction = "umap", group.by = "orig.ident", raster = FALSE) +
+  labs(title = "CD4 Integration Across All 5 Lanes") + theme_classic(base_size = 10)
+p_c4 <- DimPlot(cd4_obj, reduction = "umap", group.by = "hbsab_over100", cols = c("Over100" = "steelblue", "Under100" = "firebrick3"), raster = FALSE) +
+  labs(title = "Responder Status (Final HBsAb >=100 vs <100 mIU/mL)") + theme_classic(base_size = 10)
+
+(p_c1 | p_c2) / (p_c3 | p_c4)
+```
+
+```{r cd4-markers-plots, fig.width=13, fig.height=9}
+cd4_marker_panel <- c(
+  "TNFRSF4", "TNFRSF9", "CD40LG", "TNF", "IL2", "IFNG", "CSF2", "LTA", "MIR155HG", "CD69",
+  "ICOS", "PDCD1", "CXCR5", "IL21", "CXCR3",
+  "FOXP3", "IL2RA", "CTLA4", "IKZF2",
+  "CCR7", "SELL", "TCF7", "LEF1", "IL7R", "MKI67"
+)
+p_dot_rna <- DotPlot(cd4_obj, assay = "RNA", features = intersect(cd4_marker_panel, rownames(cd4_obj)), group.by = "cd4_compartment", dot.scale = 6) +
+  RotatedAxis() +
+  scale_color_gradient2(low = "#2166ac", mid = "grey95", high = "#b2182b") +
+  labs(title = "CD4 Compartment Transcriptional Signatures (RNA)", x = NULL, y = NULL)
+
+adt_feats <- setdiff(rownames(cd4_obj[["ADT"]]), c("IsoIgG1", "IsoIgG2A"))
+p_dot_adt <- DotPlot(cd4_obj, assay = "ADT", features = adt_feats, group.by = "cd4_compartment", dot.scale = 6) +
+  RotatedAxis() +
+  scale_color_gradient2(low = "#2166ac", mid = "grey95", high = "#b2182b") +
+  labs(title = "Surface Protein Signatures (CLR-Normalized ADT)", x = NULL, y = NULL)
+
+p_feat <- FeaturePlot(
+  cd4_obj,
+  features = c("TNFRSF4", "CD40LG", "TNFRSF9", "TNF", "IL2", "FOXP3"),
+  ncol     = 3,
+  cols     = c("grey92", "#b2182b"),
+  raster   = FALSE
+)
+
+p_dot_rna / p_dot_adt
+p_feat
+```
+
+## 4. Donor-Level CD4 / AIM Subset Frequencies & `AIM Th : OX40+ Treg` Balance
+
+```{r donor-frequencies, fig.width=13, fig.height=8}
+freq_res <- compute_donor_subset_frequencies(
+  meta_df    = cd4_obj@meta.data,
+  donor_col  = "participant_id",
+  subset_col = "cd4_compartment"
+)
+
+kable(
+  freq_res$donor_summary %>%
+    select(participant_id, Study.arm, sample_visit, Age, Sex, elisa_final, hbsab_over100, total_cd4, n_aim_th, pct_aim_th_total, n_ox40_treg, pct_ox40_treg_total, aim_th_to_ox40_treg_ratio) %>%
+    mutate(across(where(is.numeric) & !c(Age, total_cd4, n_aim_th, n_ox40_treg), ~ round(.x, 2))) %>%
+    arrange(Study.arm, desc(elisa_final)),
+  caption = "Table 4. Donor-Level CD4 Cell Counts, Conventional AIM+ Helper %, OX40+ Treg %, and AIM Th : OX40+ Treg Ratio"
+)
+
+kable(
+  freq_res$stats_summary %>%
+    mutate(
+      wilcox_p = round(wilcox_p, 4),
+      wilcox_padj = round(wilcox_padj, 4),
+      spearman_p_titer = round(spearman_p_titer, 4),
+      spearman_p_age = round(spearman_p_age, 4)
+    ) %>%
+    select(scope, subset, n_donors, median_pct_over100, median_pct_under100, wilcox_p, wilcox_padj, spearman_rho_titer, spearman_p_titer, spearman_rho_age, spearman_p_age),
+  caption = "Table 5. Donor-Level CD4 Compartment Frequency Comparisons (HBVnaive-Alum v3w1 n=14 & All Donors n=17)"
+)
+
+# Arm x Responder summary preserving all 3 Study.arm levels
+cd4_arm_tbl <- cd4_obj@meta.data %>%
+  group_by(Study.arm, hbsab_over100, .drop = FALSE) %>%
+  summarise(
+    n_donors        = n_distinct(participant_id),
+    n_cd4_cells     = n(),
+    n_aim_th_cells  = sum(is_aim_th),
+    n_polyfunc_cells = sum(is_polyfunc_aim),
+    n_ox40_treg     = sum(is_ox40_treg),
+    .groups         = "drop"
+  )
+kable(cd4_arm_tbl, caption = "Table 6. Purified CD4 & AIM Subset Cell Totals Across All Three Study Arms")
+
+p_freq_box <- ggplot(
+  freq_res$donor_subset_grid %>% filter(as.character(Study.arm) == "HBVnaive-Alum"),
+  aes(x = hbsab_over100, y = pct_of_cd4, fill = hbsab_over100)
+) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.45, width = 0.55) +
+  geom_jitter(width = 0.15, size = 2.2, shape = 21, color = "black", alpha = 0.9) +
+  facet_wrap(~ subset, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = c("Over100" = "steelblue", "Under100" = "firebrick3")) +
+  labs(
+    title    = "HBVnaive-Alum (v3w1, n = 14 Donors): CD4 Compartment Frequencies by Responder Group",
+    subtitle = "Each point = 1 independent donor (zero-filled complete grid)",
+    x        = NULL,
+    y        = "% of Purified CD4 T Cells"
+  ) +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "none", strip.background = element_rect(fill = "grey95", color = NA))
+
+p_ratio <- ggplot(
+  freq_res$donor_summary,
+  aes(x = Age, y = log2(aim_th_to_ox40_treg_ratio), color = hbsab_over100, shape = Study.arm)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(size = 3.2, alpha = 0.9) +
+  geom_smooth(
+    data = freq_res$donor_summary %>% filter(as.character(Study.arm) == "HBVnaive-Alum"),
+    aes(x = Age, y = log2(aim_th_to_ox40_treg_ratio)),
+    inherit.aes = FALSE, method = "lm", se = TRUE, color = "grey30", fill = "grey85", linewidth = 0.7
+  ) +
+  scale_color_manual(values = c("Over100" = "steelblue", "Under100" = "firebrick3")) +
+  labs(
+    title    = "Donor AIM+ Helper : OX40+ Treg Balance Across Age & Study Arm",
+    subtitle = "Linear trend shown for HBVnaive-Alum (v3w1, n = 14)",
+    x        = "Age (Years)",
+    y        = "log2((AIM+ Th + 1) / (OX40+ Treg + 1))",
+    color    = "HBsAb Titer",
+    shape    = "Study Arm"
+  ) +
+  theme_classic(base_size = 10)
+
+p_freq_box / p_ratio + plot_layout(heights = c(2, 1))
+```
+
+## 5. Donor-Level Pseudobulk Differential Expression (`DESeq2`) & Pathway Scoring (`fgsea`)
+
+All differential expression tests aggregate raw integer UMI counts to **1 pseudobulk profile per donor (`participant_id`)** before fitting `DESeq2`, completely avoiding single-cell pseudoreplication.
+
+```{r pseudobulk-deseq2}
+# Build MSigDB Hallmark (50 sets) + curated vaccine/T-cell pathways (using msigdbr 25.1.1 API)
+msig_h <- msigdbr::msigdbr(species = "Homo sapiens", collection = "H")
+hallmark_list <- split(msig_h$gene_symbol, msig_h$gs_name)
+curated_t_sets <- list(
+  CURATED_AIM_CORE_ACTIVATION = c("TNFRSF4", "TNFRSF9", "CD40LG", "CD69", "MIR155HG", "TNF", "IL2", "IFNG", "CSF2", "LTA", "ICOS", "IL2RA", "NAMPT", "FABP5", "CD82", "XCL1", "XCL2"),
+  CURATED_CTFH_B_CELL_HELP    = c("CXCR5", "PDCD1", "ICOS", "CD40LG", "IL21", "MAF", "BCL6", "TOX2", "SH2D1A", "CD200", "POU2AF1", "CXCL13", "SLAMF6", "TIGIT", "BTLA"),
+  CURATED_TREG_IMMUNOREG      = c("FOXP3", "IL2RA", "CTLA4", "IKZF2", "TIGIT", "TNFRSF18", "PRDM1", "IL10", "LAG3", "ENTPD1", "TGFB1", "LRRC32"),
+  CURATED_TYPE1_IFNG_CYTOTOX  = c("IFNG", "TBX21", "CXCR3", "GZMB", "GZMA", "PRF1", "NKG7", "CCL5", "CCL4", "EOMES", "STAT1", "IRF1", "IL12RB2", "FASLG", "TNF")
+)
+pathway_collection <- c(hallmark_list, curated_t_sets)
+
+# Population 1 (Primary): Conventional FOXP3- OX40+ AIM Helper CD4s (is_aim_th)
+naive_aim_th_cells <- colnames(cd4_obj)[cd4_obj$is_aim_th & as.character(cd4_obj$Study.arm) == "HBVnaive-Alum"]
+all_aim_th_cells   <- colnames(cd4_obj)[cd4_obj$is_aim_th]
+
+pb_aim_naive <- build_donor_pseudobulk(
+  cd4_obj,
+  cells_keep           = naive_aim_th_cells,
+  min_cells_per_donor  = 15L,
+  min_gene_count       = 10L,
+  min_donors_expressed = 3L
+)
+pb_aim_all <- build_donor_pseudobulk(
+  cd4_obj,
+  cells_keep           = all_aim_th_cells,
+  min_cells_per_donor  = 15L,
+  min_gene_count       = 10L,
+  min_donors_expressed = 3L
+)
+
+# Population 2: Core Polyfunctional AIM+ Th (OX40hi 4-1BB+ CD40L+ TNF+ IL2+ IFNG+)
+naive_poly_cells <- colnames(cd4_obj)[cd4_obj$is_polyfunc_aim & as.character(cd4_obj$Study.arm) == "HBVnaive-Alum"]
+pb_poly_naive <- build_donor_pseudobulk(
+  cd4_obj,
+  cells_keep           = naive_poly_cells,
+  min_cells_per_donor  = 3L,
+  min_gene_count       = 5L,
+  min_donors_expressed = 3L
+)
+
+# Population 3: Total OX40+ CD4 (AIM_Th + AIM_OX40_Treg — surface-only OX40+ comparison)
+naive_ox40_all_cells <- colnames(cd4_obj)[cd4_obj$is_any_ox40_cluster & as.character(cd4_obj$Study.arm) == "HBVnaive-Alum"]
+pb_ox40_naive <- build_donor_pseudobulk(
+  cd4_obj,
+  cells_keep           = naive_ox40_all_cells,
+  min_cells_per_donor  = 15L,
+  min_gene_count       = 10L,
+  min_donors_expressed = 3L
+)
+
+# Fit donor-level DESeq2 models
+# A1. Primary Responder contrast within homogeneous HBVnaive-Alum v3w1 (Over100 vs Under100)
+de_aim_resp_naive <- run_pseudobulk_deseq2(
+  pb_aim_naive$counts_filtered,
+  pb_aim_naive$donor_meta,
+  design_formula = ~ hbsab_over100,
+  contrast_spec  = c("hbsab_over100", "Over100", "Under100"),
+  contrast_label = "AIM_Th_HBVnaive_Over100_vs_Under100"
+)
+
+# A2. Sensitivity check adjusting for pilot-lane participation (has_pilot_lane + hbsab_over100)
+de_aim_resp_batch_adj <- run_pseudobulk_deseq2(
+  pb_aim_naive$counts_filtered,
+  pb_aim_naive$donor_meta,
+  design_formula = ~ has_pilot_lane + hbsab_over100,
+  contrast_spec  = c("hbsab_over100", "Over100", "Under100"),
+  contrast_label = "AIM_Th_HBVnaive_BatchAdj_Over100_vs_Under100"
+)
+
+# A3. Continuous log10(elisa_final) model in HBVnaive-Alum v3w1 AIM+ Th
+de_aim_cont_titer <- run_pseudobulk_deseq2(
+  pb_aim_naive$counts_filtered,
+  pb_aim_naive$donor_meta,
+  design_formula = ~ log10_elisa_final,
+  coef_name      = "log10_elisa_final",
+  contrast_label = "AIM_Th_HBVnaive_Continuous_log10HBsAb"
+)
+
+# B. All-donor arm-adjusted responder model & Study.arm effect (n = 17 donors)
+de_aim_resp_all <- run_pseudobulk_deseq2(
+  pb_aim_all$counts_filtered,
+  pb_aim_all$donor_meta,
+  design_formula = ~ Study.arm + hbsab_over100,
+  contrast_spec  = c("hbsab_over100", "Over100", "Under100"),
+  contrast_label = "AIM_Th_AllDonors_ArmAdj_Over100_vs_Under100"
+)
+de_aim_arm_effect <- run_pseudobulk_deseq2(
+  pb_aim_all$counts_filtered,
+  pb_aim_all$donor_meta,
+  design_formula = ~ hbsab_over100 + Study.arm,
+  contrast_spec  = c("Study.arm", "HBVimmune-Alum", "HBVnaive-Alum"),
+  contrast_label = "AIM_Th_HBVimmune_v1w1_vs_HBVnaive_v3w1"
+)
+
+# C. Continuous Aging contrast (+10 years) in HBVnaive-Alum v3w1 AIM+ Th
+de_aim_age_naive <- run_pseudobulk_deseq2(
+  pb_aim_naive$counts_filtered,
+  pb_aim_naive$donor_meta,
+  design_formula = ~ Age_decade,
+  coef_name      = "Age_decade",
+  contrast_label = "AIM_Th_HBVnaive_Age_per_Decade"
+)
+
+# D. Core Polyfunctional AIM+ Th & Total OX40+ CD4 Responder contrasts
+de_poly_resp_naive <- run_pseudobulk_deseq2(
+  pb_poly_naive$counts_filtered,
+  pb_poly_naive$donor_meta,
+  design_formula = ~ hbsab_over100,
+  contrast_spec  = c("hbsab_over100", "Over100", "Under100"),
+  contrast_label = "Polyfunc_AIM_HBVnaive_Over100_vs_Under100"
+)
+de_ox40_resp_naive <- run_pseudobulk_deseq2(
+  pb_ox40_naive$counts_filtered,
+  pb_ox40_naive$donor_meta,
+  design_formula = ~ hbsab_over100,
+  contrast_spec  = c("hbsab_over100", "Over100", "Under100"),
+  contrast_label = "Total_OX40_CD4_HBVnaive_Over100_vs_Under100"
+)
+
+# Summarize DE gene counts across all donor-level pseudobulk models
+all_de_models <- list(
+  de_aim_resp_naive$de_table,
+  de_aim_resp_batch_adj$de_table,
+  de_aim_cont_titer$de_table,
+  de_aim_resp_all$de_table,
+  de_aim_arm_effect$de_table,
+  de_aim_age_naive$de_table,
+  de_poly_resp_naive$de_table,
+  de_ox40_resp_naive$de_table
+)
+
+de_overview_tbl <- bind_rows(lapply(all_de_models, function(tbl) {
+  tibble(
+    contrast          = unique(tbl$contrast)[1],
+    n_genes_tested    = nrow(tbl),
+    n_padj_lt_0.05    = sum(!is.na(tbl$padj) & tbl$padj < 0.05),
+    n_padj_lt_0.10    = sum(!is.na(tbl$padj) & tbl$padj < 0.10),
+    n_nominal_p_lt_0.01 = sum(!is.na(tbl$pvalue) & tbl$pvalue < 0.01),
+    top_up_genes      = paste(head(tbl$gene[!is.na(tbl$pvalue) & tbl$log2FoldChange > 0][order(tbl$pvalue[!is.na(tbl$pvalue) & tbl$log2FoldChange > 0])], 5), collapse = ", "),
+    top_down_genes    = paste(head(tbl$gene[!is.na(tbl$pvalue) & tbl$log2FoldChange < 0][order(tbl$pvalue[!is.na(tbl$pvalue) & tbl$log2FoldChange < 0])], 5), collapse = ", ")
+  )
+}))
+kable(de_overview_tbl, caption = "Table 7. Donor-Level Pseudobulk DESeq2 Summary Across Populations & Contrasts")
+
+kable(
+  head(de_aim_resp_naive$de_table, 20) %>%
+    mutate(across(c(baseMean, log2FoldChange, lfcSE, stat), ~ round(.x, 3)),
+           pvalue = signif(pvalue, 3), padj = signif(padj, 3)),
+  caption = "Table 8. Top 20 Genes: AIM+ Helper CD4 Pseudobulk DESeq2 (HBVnaive-Alum Over100 vs Under100)"
+)
+
+kable(
+  head(de_aim_age_naive$de_table, 20) %>%
+    mutate(across(c(baseMean, log2FoldChange, lfcSE, stat), ~ round(.x, 3)),
+           pvalue = signif(pvalue, 3), padj = signif(padj, 3)),
+  caption = "Table 9. Top 20 Genes: AIM+ Helper CD4 Pseudobulk DESeq2 Across Age (per +10 Years, HBVnaive-Alum)"
+)
+```
+
+```{r pseudobulk-volcanoes-and-heatmap, fig.width=13, fig.height=11}
+plot_pb_volcano <- function(de_tbl, title_txt, pos_label, neg_label, fc_thresh = 0.4) {
+  df <- de_tbl %>%
+    filter(!is.na(pvalue), !is.na(log2FoldChange)) %>%
+    mutate(
+      pvalue_plot = pmax(pvalue, 1e-30),
+      direction = case_when(
+        log2FoldChange >= fc_thresh & pvalue < 0.05  ~ pos_label,
+        log2FoldChange <= -fc_thresh & pvalue < 0.05 ~ neg_label,
+        TRUE                                         ~ "Not Significant"
+      )
+    )
+  cand <- df %>% filter(direction != "Not Significant", !grepl("^(ENSG|LINC|LOC|MIR[0-9])", gene))
+  top_pos <- head(cand$gene[cand$direction == pos_label][order(cand$pvalue[cand$direction == pos_label])], 12)
+  top_neg <- head(cand$gene[cand$direction == neg_label][order(cand$pvalue[cand$direction == neg_label])], 12)
+  df$label <- ifelse(df$gene %in% c(top_pos, top_neg), df$gene, "")
+
+  cols <- stats::setNames(c("steelblue", "firebrick3", "grey75"), c(pos_label, neg_label, "Not Significant"))
+  ggplot(df, aes(x = log2FoldChange, y = -log10(pvalue_plot), color = direction)) +
+    geom_vline(xintercept = c(-fc_thresh, fc_thresh), linetype = "dashed", color = "grey55") +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey55") +
+    geom_point(alpha = 0.65, size = 1.8) +
+    ggrepel::geom_text_repel(aes(label = label), size = 3.2, fontface = "italic", max.overlaps = Inf, show.legend = FALSE) +
+    scale_color_manual(values = cols) +
+    labs(title = title_txt, x = "Pseudobulk DESeq2 log2 Fold Change", y = "-log10(Nominal P-value)", color = NULL) +
+    theme_classic(base_size = 10) +
+    theme(legend.position = "top")
+}
+
+p_v1 <- plot_pb_volcano(
+  de_aim_resp_naive$de_table,
+  "AIM+ Helper CD4: Over100 vs Under100 (HBVnaive-Alum, n=14 Donors)",
+  pos_label = "Enriched in Over100",
+  neg_label = "Enriched in Under100"
+)
+p_v2 <- plot_pb_volcano(
+  de_aim_age_naive$de_table,
+  "AIM+ Helper CD4: Aging Effect per +10 Years (HBVnaive-Alum, n=14 Donors)",
+  pos_label = "Older (+10 yr)",
+  neg_label = "Younger (-10 yr)",
+  fc_thresh = 0.25
+)
+p_v1 | p_v2
+
+# Donor-ordered pseudobulk VST heatmap of top Over100 vs Under100 genes
+cand_hm <- de_aim_resp_naive$de_table %>%
+  filter(!is.na(pvalue), !grepl("^(ENSG|LINC|LOC)", gene))
+hm_up   <- head(cand_hm$gene[cand_hm$log2FoldChange > 0][order(cand_hm$pvalue[cand_hm$log2FoldChange > 0])], 15)
+hm_down <- head(cand_hm$gene[cand_hm$log2FoldChange < 0][order(cand_hm$pvalue[cand_hm$log2FoldChange < 0])], 15)
+hm_genes <- unique(c(hm_up, hm_down))
+
+dm_ord <- pb_aim_naive$donor_meta %>% arrange(hbsab_over100, elisa_final)
+vst_sub <- de_aim_resp_naive$vst_mat[hm_genes, rownames(dm_ord), drop = FALSE]
+vst_z <- t(scale(t(vst_sub)))
+vst_z[is.na(vst_z)] <- 0
+vst_z[vst_z > 2.5] <- 2.5
+vst_z[vst_z < -2.5] <- -2.5
+
+annot_col <- data.frame(
+  Responder  = dm_ord$hbsab_over100,
+  log10HBsAb = round(dm_ord$log10_elisa_final, 2),
+  Age        = dm_ord$Age,
+  row.names  = rownames(dm_ord)
+)
+pheatmap::pheatmap(
+  vst_z,
+  annotation_col    = annot_col,
+  cluster_cols      = FALSE,
+  cluster_rows      = TRUE,
+  color             = colorRampPalette(c("#2166ac", "white", "#b2182b"))(100),
+  main              = "AIM+ Helper CD4 Pseudobulk VST Z-Scores (Ordered by Final HBsAb Titer, n = 14 HBVnaive-Alum Donors)",
+  fontsize_row      = 8.5,
+  fontsize_col      = 9
+)
+```
+
+### 5.1 Donor-Level Pathway Enrichment (`fgsea`) & VST Pathway Activity Scores
+
+```{r pathway-analysis, fig.width=12, fig.height=9}
+fg_resp_naive <- run_fgsea_pathways(de_aim_resp_naive$de_table, pathway_collection, min_size = 10L, max_size = 500L)
+fg_titer_cont <- run_fgsea_pathways(de_aim_cont_titer$de_table, pathway_collection, min_size = 10L, max_size = 500L)
+fg_age_naive  <- run_fgsea_pathways(de_aim_age_naive$de_table, pathway_collection, min_size = 10L, max_size = 500L)
+fg_poly_resp  <- run_fgsea_pathways(de_poly_resp_naive$de_table, pathway_collection, min_size = 10L, max_size = 500L)
+
+pw_vst_scores <- score_donor_pathways(de_aim_resp_naive$vst_mat, pb_aim_naive$donor_meta, pathway_collection, min_genes = 5L)
+
+kable(
+  head(fg_resp_naive, 18) %>%
+    mutate(pathway = gsub("^HALLMARK_", "H_", pathway),
+           NES = round(NES, 2), ES = round(ES, 2),
+           pval = signif(pval, 3), padj = signif(padj, 3)),
+  caption = "Table 10. Top Pathways in AIM+ Helper CD4 (fgsea on Donor-Level DESeq2 Wald Stat: Over100 vs Under100)"
+)
+
+kable(
+  head(fg_age_naive, 15) %>%
+    mutate(pathway = gsub("^HALLMARK_", "H_", pathway),
+           NES = round(NES, 2), ES = round(ES, 2),
+           pval = signif(pval, 3), padj = signif(padj, 3)),
+  caption = "Table 11. Top Age-Associated Pathways in AIM+ Helper CD4 (fgsea on Donor-Level DESeq2 Wald Stat: per +10 Years)"
+)
+
+kable(
+  head(pw_vst_scores$stats_table, 15) %>%
+    mutate(pathway = gsub("^HALLMARK_", "H_", pathway),
+           wilcox_p = round(wilcox_p, 4), spearman_p_titer = round(spearman_p_titer, 4)),
+  caption = "Table 12. Donor-Level VST Pathway Module Z-Score Comparisons (AIM+ Helper CD4, HBVnaive-Alum)"
+)
+
+plot_fgsea_lollipop <- function(fg_tbl, title_txt, n_show = 16L) {
+  top_df <- bind_rows(
+    fg_tbl %>% filter(NES > 0) %>% slice_min(order_by = pval, n = ceiling(n_show / 2), with_ties = FALSE),
+    fg_tbl %>% filter(NES < 0) %>% slice_min(order_by = pval, n = floor(n_show / 2), with_ties = FALSE)
+  ) %>%
+    distinct(pathway, .keep_all = TRUE) %>%
+    mutate(
+      clean_pw = gsub("^(HALLMARK_|CURATED_)", "", pathway),
+      dir      = ifelse(NES > 0, "Positive NES", "Negative NES"),
+      sig_flag = ifelse(!is.na(padj) & padj < 0.05, "FDR < 0.05", "Nominal / NS")
+    ) %>%
+    arrange(NES)
+  top_df$clean_pw <- factor(top_df$clean_pw, levels = top_df$clean_pw)
+
+  ggplot(top_df, aes(x = NES, y = clean_pw)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_segment(aes(x = 0, xend = NES, y = clean_pw, yend = clean_pw), color = "grey65", linewidth = 0.9) +
+    geom_point(aes(fill = dir, size = -log10(pmax(pval, 1e-10)), shape = sig_flag), color = "black") +
+    scale_fill_manual(values = c("Positive NES" = "steelblue", "Negative NES" = "firebrick3")) +
+    scale_shape_manual(values = c("FDR < 0.05" = 21, "Nominal / NS" = 22)) +
+    guides(fill = guide_legend(override.aes = list(shape = 21, size = 4))) +
+    labs(title = title_txt, x = "Normalized Enrichment Score (NES)", y = NULL, size = "-log10(P)", fill = "Direction", shape = "Significance") +
+    theme_classic(base_size = 9.5)
+}
+
+p_fg1 <- plot_fgsea_lollipop(fg_resp_naive, "AIM+ Th fgsea: Over100 (+) vs Under100 (-)")
+p_fg2 <- plot_fgsea_lollipop(fg_age_naive, "AIM+ Th fgsea: Older (+) vs Younger (-)")
+p_fg1 / p_fg2
+```
+
+## 6. Peripheral Blood AIM $\leftrightarrow$ Draining Lymph Node TCR$\beta$ Clonal Bridge
+
+```{r ln-tcrb-bridge, fig.width=13, fig.height=10}
+raw_mat_dir <- file.path(params$hub_dir, "data/scrna_raw/geo_matrices_vdj")
+raw_snp_dir <- file.path(params$hub_dir, "data/scrna_raw/souporcell")
+
+# 1. Raw post-CellRanger LN VDJ contigs filtered strictly to Souporcell genetic singlets
+raw_ln_trb_df <- extract_raw_ln_singlet_trb(raw_mat_dir = raw_mat_dir, raw_snp_dir = raw_snp_dir)
+
+# 2. Extract lightweight metadata tables from curated LN CD4 & LN Tfh objects, then free 4.5 GB RAM immediately
+ln_cd4_path <- file.path(params$hub_dir, params$ln_cd4_qs2_relpath)
+ln_tfh_path <- file.path(params$hub_dir, params$ln_tfh_rds_relpath)
+
+ln_cd4_meta <- NULL
+if (file.exists(ln_cd4_path)) {
+  tmp_ln_cd4 <- qs2::qs_read(ln_cd4_path)
+  ln_cd4_meta <- tmp_ln_cd4@meta.data %>%
+    rownames_to_column("cell_barcode") %>%
+    select(any_of(c("cell_barcode", "orig.ident", "subject", "CTaa", "CTstrict", "CD4.subset.annotation", "titer.categ")))
+  rm(tmp_ln_cd4); gc()
+}
+
+ln_tfh_meta <- NULL
+if (file.exists(ln_tfh_path)) {
+  tmp_ln_tfh <- readRDS(ln_tfh_path)
+  ln_tfh_meta <- tmp_ln_tfh@meta.data %>%
+    rownames_to_column("cell_barcode") %>%
+    select(any_of(c("cell_barcode", "orig.ident", "subject", "CTaa", "CTstrict", "CD4.subset.annotation", "tfh.subset.annotation", "titer.categ")))
+  rm(tmp_ln_tfh); gc()
+}
+
+# 3. Public IEDB Hepatitis B TCRbeta database & prior reference overlap CSV
+iedb_path <- file.path(params$hub_dir, params$iedb_csv_relpath)
+iedb_trbs <- if (file.exists(iedb_path)) {
+  parse_iedb_hepb_trb(read.csv(iedb_path, stringsAsFactors = FALSE))
+} else {
+  character(0)
+}
+
+ref_ov_path <- file.path(params$hub_dir, params$ref_overlap_relpath)
+ref_ov_df <- if (file.exists(ref_ov_path)) {
+  read.csv(ref_ov_path, stringsAsFactors = FALSE)
+} else {
+  NULL
+}
+
+pbmc_cd4_meta <- cd4_obj@meta.data %>%
+  mutate(cell_barcode = colnames(cd4_obj))
+
+bridge_res <- compute_pbmc_ln_tcrb_bridge(
+  pbmc_meta_df    = pbmc_cd4_meta,
+  normalize_id_fn = normalize_scrna_participant_id,
+  ln_cd4_meta_df  = ln_cd4_meta,
+  ln_tfh_meta_df  = ln_tfh_meta,
+  raw_ln_trb_df   = raw_ln_trb_df,
+  iedb_trb_vec    = iedb_trbs,
+  ref_overlap_df  = ref_ov_df,
+  pbmc_subset_col = "cd4_compartment"
+)
+
+# Attach clonal bridge flags to cd4_obj metadata
+bf_df <- as.data.frame(bridge_res$cell_flags)
+rownames(bf_df) <- bf_df$cell_barcode
+bf_df$cell_barcode <- NULL
+cd4_obj <- AddMetaData(cd4_obj, metadata = bf_df[colnames(cd4_obj), , drop = FALSE])
+
+cat(sprintf(
+  "PBMC CD4 cells with resolved TRB: %d | Shared w/ Raw LN VDJ singlets: %d cells | Shared w/ Annotated LN CD4: %d cells (%d unique TRB clonotypes) | Shared w/ LN Tfh: %d cells | Autologous LN-shared: %d cells | IEDB HepB match: %d cells\n",
+  sum(cd4_obj$has_resolved_trb),
+  sum(cd4_obj$shared_ln_raw_vdj),
+  sum(cd4_obj$shared_ln_cd4),
+  nrow(bridge_res$shared_clones_tbl),
+  sum(cd4_obj$shared_ln_tfh),
+  sum(cd4_obj$shared_ln_autologous),
+  sum(cd4_obj$matches_iedb_hepb)
+))
+
+if (nrow(bridge_res$ref_audit) > 0L) {
+  kable(bridge_res$ref_audit, caption = "Table 13. Cross-Check Against Reference 20260324_tcrb_lymphnodeAIM_overlap_counts.csv (Purified PBMC CD4 Scope)")
+}
+
+kable(
+  bridge_res$enrichment_tbl %>%
+    mutate(
+      p_ln_cd4 = signif(p_ln_cd4, 3), padj_ln_cd4 = signif(padj_ln_cd4, 3),
+      p_ln_tfh = signif(p_ln_tfh, 3), padj_ln_tfh = signif(padj_ln_tfh, 3)
+    ),
+  caption = "Table 14. Fisher's Exact Enrichment of Draining-LN-Shared & LN-Tfh-Shared TCRbeta Clones Across PBMC CD4 Compartments"
+)
+
+kable(
+  bridge_res$autologous_pairs %>%
+    count(participant_id, name = "n_autologous_shared_trb_clonotypes"),
+  caption = "Table 15. Autologous (Same-Participant) Shared TCRbeta Clonotypes Between Peripheral Blood CD4 and Draining LN CD4"
+)
+
+kable(
+  head(bridge_res$shared_clones_tbl, 25),
+  caption = "Table 16. Top 25 Shared Peripheral Blood CD4 <-> Draining LN CD4 TCRbeta Clonotypes"
+)
+
+# Visualizations: (1) UMAP highlighting LN-CD4 & LN-Tfh shared cells, (2) PBMC x LN subset sharing heatmap
+ln_cd4_cells_hl <- colnames(cd4_obj)[cd4_obj$shared_ln_cd4]
+ln_tfh_cells_hl <- colnames(cd4_obj)[cd4_obj$shared_ln_tfh]
+
+p_br1 <- DimPlot(
+  cd4_obj,
+  reduction       = "umap",
+  cells.highlight = ln_cd4_cells_hl,
+  cols.highlight  = "#d73027",
+  cols            = "grey88",
+  sizes.highlight = 1.2,
+  raster          = FALSE
+) +
+  labs(title = sprintf("PBMC CD4 Sharing TCRbeta w/ Draining LN CD4 (%d Cells)", length(ln_cd4_cells_hl))) +
+  theme_classic(base_size = 10) + theme(legend.position = "none")
+
+p_br2 <- DimPlot(
+  cd4_obj,
+  reduction       = "umap",
+  cells.highlight = ln_tfh_cells_hl,
+  cols.highlight  = "#08519c",
+  cols            = "grey88",
+  sizes.highlight = 1.4,
+  raster          = FALSE
+) +
+  labs(title = sprintf("PBMC CD4 Sharing TCRbeta w/ Draining LN Tfh (%d Cells)", length(ln_tfh_cells_hl))) +
+  theme_classic(base_size = 10) + theme(legend.position = "none")
+
+p_br3 <- ggplot(
+  bridge_res$compartment_ln_cross,
+  aes(x = ln_subset, y = pbmc_subset, fill = n_shared_clonotypes)
+) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(aes(label = n_shared_clonotypes), size = 3.3, fontface = "bold") +
+  scale_fill_gradient(low = "#f7fbff", high = "#08519c") +
+  labs(
+    title = "Clonal Bridge Matrix: Unique Shared TCRbeta Clonotypes Across PBMC CD4 × Draining LN CD4 Subsets",
+    x     = "Draining Lymph Node CD4 Subset (20260921_obj1.clean)",
+    y     = "Peripheral Blood CD4 Compartment",
+    fill  = "Shared TRBs"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+
+(p_br1 | p_br2) / p_br3 + plot_layout(heights = c(1, 1.15))
+```
+
+## 7. Save Phase 2 Annotated Checkpoints (`.qs2` & `.rds` for RStudio Inspection)
+
+```{r save-checkpoints}
+SeuratObject::Misc(cd4_obj, "phase2_analysis_tables") <- list(
+  broad_lineage_clusters = broad_cls$cluster_summary,
+  lane_lineage_counts    = lane_lin_tbl,
+  cd4_cluster_summary    = cd4_ann$cluster_summary,
+  donor_frequencies      = freq_res,
+  cd4_arm_summary        = cd4_arm_tbl,
+  de_overview            = de_overview_tbl,
+  de_tables = list(
+    aim_th_resp_naive     = de_aim_resp_naive$de_table,
+    aim_th_resp_batch_adj = de_aim_resp_batch_adj$de_table,
+    aim_th_cont_titer     = de_aim_cont_titer$de_table,
+    aim_th_resp_all       = de_aim_resp_all$de_table,
+    aim_th_arm_effect     = de_aim_arm_effect$de_table,
+    aim_th_age_naive      = de_aim_age_naive$de_table,
+    polyfunc_resp_naive   = de_poly_resp_naive$de_table,
+    total_ox40_resp_naive = de_ox40_resp_naive$de_table
+  ),
+  fgsea_tables = list(
+    aim_th_resp_naive   = fg_resp_naive,
+    aim_th_cont_titer   = fg_titer_cont,
+    aim_th_age_naive    = fg_age_naive,
+    polyfunc_resp_naive = fg_poly_resp
+  ),
+  donor_vst_pathway_scores = pw_vst_scores,
+  tcrb_ln_bridge = list(
+    shared_clones_tbl    = bridge_res$shared_clones_tbl,
+    autologous_pairs     = bridge_res$autologous_pairs,
+    compartment_ln_cross = bridge_res$compartment_ln_cross,
+    enrichment_tbl       = bridge_res$enrichment_tbl,
+    ref_audit            = bridge_res$ref_audit
+  )
+)
+
+if (isTRUE(params$save_checkpoints)) {
+  qs2_out <- file.path(params$hub_dir, params$out_cd4_qs2_relpath)
+  rds_out <- file.path(params$hub_dir, params$out_cd4_rds_relpath)
+  dir.create(dirname(qs2_out), showWarnings = FALSE, recursive = TRUE)
+
+  qs2::qs_save(cd4_obj, qs2_out)
+  saveRDS(cd4_obj, rds_out)
+
+  cat(sprintf(
+    "Saved Phase 2 CD4/AIM checkpoints:\n  - %s (%.1f MB)\n  - %s (%.1f MB)\n  Cells: %d | Assays: %s\n",
+    qs2_out, file.info(qs2_out)$size / 1024^2,
+    rds_out, file.info(rds_out)$size / 1024^2,
+    ncol(cd4_obj),
+    paste(SeuratObject::Assays(cd4_obj), collapse = ", ")
+  ))
+}
+```
