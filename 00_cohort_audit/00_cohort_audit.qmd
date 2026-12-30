@@ -3,81 +3,99 @@ title: "00 — HBV Vaccine Cohort Inventory Audit"
 format:
   html:
     toc: true
+    toc-depth: 3
     code-fold: false
+    embed-resources: true
 params:
-  hub_dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
-  hbv_root: "E:/HBV vaccine"
+  hub.dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
+  hbv.root: "E:/HBV vaccine"
 editor: visual
 ---
 
 ## Overview
 
-Reconciles participant IDs across all three study arms (`HBVnaive-Alum`, `HBVnaive-CpG`, `HBVimmune-Alum`) and all locally available modalities:
+This notebook builds a single **participant × modality inventory** across all three study arms (`HBVnaive-Alum`, `HBVnaive-CpG`, `HBVimmune-Alum`) using `data.table`. It loads each local data source step by step, prints quick sanity-check tables and plots along the way, flags data-hygiene issues, and exports three summary CSVs to `outs/`:
 
-- Master serology / metadata (`elisa_mergeMeta_with_offsetVisitDates.rds`)
-- Chaotropic avidity (`2M`/`4M`)
-- Baseline Olink proteomics (`PRL_HC_1849_Extended_Report.csv`, 48 assays)
-- HLA-DRB1 typing (`HLAtyping_table.tsv` + `DRB1_summary.tsv`)
-- Ex vivo flow phenotyping & MHC-II tetramers (`20260320Pheno_cleandata_table_xy.xls`)
-- B-cell OMIQ phenotyping (`20260311_bcells_pheno_pbs_omiq.xlsx`)
-- AIM flow cytometry (`FLOW/AIM new` & `FLOW/AIM wk1 20250425-0513`)
-- Documented scRNAseq lane membership (pending BigPurple download; see `docs/bigpurple_shopping_list.md`)
+- `outs/master_participant_modality_matrix.csv` *(1 row per participant across all sources)*
+- `outs/cohort_modality_summary_by_arm.csv` *(arm-level counts)*
+- `outs/cohort_audit_flags.csv` *(mismatches, missing controls, ambiguous HLA calls, unparsed IDs)*
 
-```{r audit-functions}
-# ==============================================================================
-# 00_cohort_inventory_audit.R
-# Master Participant x Modality Coverage Audit for the NYU HBV Vaccine Study
-#
-# Purpose:
-#   Reconciles participant IDs across all study arms (HBVnaive-Alum,
-#   HBVnaive-CpG, HBVimmune-Alum) and modalities present locally in
-#   E:\HBV vaccine, plus documents known scRNAseq lane membership from
-#   ES_HepB/20260528_hbv_pipeline.R (pending BigPurple download).
-#
-# Outputs (written to outs/):
-#   - master_participant_modality_matrix.csv
-#   - cohort_modality_summary_by_arm.csv
-#   - cohort_audit_flags.csv
-#
-# Usage:
-#   Rscript "00_cohort_inventory_audit.R"
-# ==============================================================================
+> **Note on exported CSV column names:** All R objects and working columns inside this notebook use **period-separated names** (`participant.id`, `study.arm`, `elisa.final`, etc.). Right before writing `master_participant_modality_matrix.csv`, we map column names back to the original underscore schema so downstream notebooks (`05_pbmc_scrnaseq/05a_ingest_demux_qc.qmd`) continue working without changes.
 
+---
+
+## 1. Setup & Helper Functions
+
+```{r setup}
 suppressPackageStartupMessages({
-  library(dplyr)
-  library(tidyr)
-  library(readr)
-  library(readxl)
-  library(stringr)
+  library(data.table)   # Core tabular wrangling (fast, explicit [i, j, by] syntax)
+  library(readxl)       # Reading Excel (.xls / .xlsx) files
+  library(stringr)      # Consistent regex matching and trimming
+  library(ggplot2)      # Figures
+  library(scales)       # Axis formatting helpers
+  library(patchwork)    # Combining multiple ggplots side by side
+  library(knitr)        # Clean formatted tables in HTML output
 })
 
+# Consistent clean theme used for all plots in this notebook
+theme.hbv <- theme_bw(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey94", color = "grey70"),
+    strip.text       = element_text(face = "bold", color = "black"),
+    plot.title       = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle    = element_text(hjust = 0.5, color = "grey30")
+  )
+
+# Color palette for HBsAb response categories
+resp.colors <- c(
+  "High (>=100)"     = "#2C7BB6",
+  "Moderate (10-99)" = "#FDAE61",
+  "Low (<10)"        = "#D7191C",
+  "Missing"          = "grey75"
+)
+
+# Color palette for study arms
+arm.colors <- c(
+  "HBVnaive-Alum"  = "#3B6FB6",
+  "HBVnaive-CpG"   = "#1B9E77",
+  "HBVimmune-Alum" = "#D95F02"
+)
+
+# Print active input roots so paths are transparent when running in RStudio
+cat("Hub directory :", params$hub.dir, "\n")
+cat("HBV root      :", params$hbv.root, "\n")
+```
+
+```{r helper-functions}
 # ------------------------------------------------------------------------------
-# Pure helper functions (safe to source for unit testing)
+# Helper Functions (pure data.table functions; safe to source for unit testing)
 # ------------------------------------------------------------------------------
 
-#' Normalize participant identifiers to canonical lowercase "hbvx-NNNN".
-#' Accepts formats such as "hbvx-0007", "hbvx_0007", "NLV-HBVX-0043",
-#' "HBVX-43", "43", "0043", or "43LNa". Returns NA_character_ for invalid/empty.
-normalize_participant_id <- function(x) {
-  if (length(x) == 0) return(character(0))
+# Standardize participant IDs to lowercase "hbvx-NNNN".
+# Handles variants like "NLV-HBVX-0043", "hbvx_0007", "HBVX-5", "43", "0033LNa".
+# Returns NA_character_ for blanks, zeros, non-numeric labels, or >4-digit strings.
+normalize.participant.id <- function(x) {
+  if (length(x) == 0L) return(character(0))
+
   vapply(as.character(x), function(val) {
     if (is.na(val)) return(NA_character_)
     s <- str_trim(tolower(val))
     if (s == "" || s == "na" || s == "nan") return(NA_character_)
 
-    # Match NLV-HBVX-NNNN or HBVX[-_]NNNN (with optional LN/visit suffix)
-    m_pref <- str_match(s, "(?:nlv[-_])?hbvx[-_]?(\\d{1,4})")
-    if (!is.na(m_pref[1, 2])) {
-      num <- suppressWarnings(as.integer(m_pref[1, 2]))
-      if (!is.na(num) && num > 0) return(sprintf("hbvx-%04d", num))
+    # Case 1: prefixed ID (e.g., "nlv-hbvx-0033lna", "hbvx_7")
+    m.pref <- str_match(s, "(?:nlv[-_])?hbvx[-_]?(\\d{1,4})")
+    if (!is.na(m.pref[1, 2])) {
+      num <- suppressWarnings(as.integer(m.pref[1, 2]))
+      if (!is.na(num) && num > 0L) return(sprintf("hbvx-%04d", num))
       return(NA_character_)
     }
 
-    # Match bare numeric IDs (1-4 digits)
-    m_num <- str_match(s, "^(\\d{1,4})$")
-    if (!is.na(m_num[1, 2])) {
-      num <- suppressWarnings(as.integer(m_num[1, 2]))
-      if (!is.na(num) && num > 0) return(sprintf("hbvx-%04d", num))
+    # Case 2: bare numeric ID (1 to 4 digits, e.g., "7" or "0094")
+    m.num <- str_match(s, "^(\\d{1,4})$")
+    if (!is.na(m.num[1, 2])) {
+      num <- suppressWarnings(as.integer(m.num[1, 2]))
+      if (!is.na(num) && num > 0L) return(sprintf("hbvx-%04d", num))
       return(NA_character_)
     }
 
@@ -85,555 +103,900 @@ normalize_participant_id <- function(x) {
   }, character(1), USE.NAMES = FALSE)
 }
 
-#' Parse filenames from FLOW/AIM new/exported_clean_AIM/CD4_T_only
-#' Example: "A2 27_v1w0_TubeRack_001_Time, FSC-A subset_CD4+.fcs"
-parse_aim_new_filename <- function(fname) {
-  base <- basename(as.character(fname))
-  m <- str_match(base, "^([A-H]\\d+)\\s+(\\d+)_([vV]\\d+[wW]\\d+)_TubeRack_(\\d+)")
-  tibble(
-    file = base,
-    well = m[, 2],
-    participant_id = normalize_participant_id(m[, 3]),
-    visit = tolower(m[, 4]),
-    rack = m[, 5],
-    parsed_ok = !is.na(m[, 3]) & !is.na(m[, 4])
+# Parse exported FCS filenames from FLOW/AIM new/exported_clean_AIM/CD4_T_only.
+# Example: "A2 27_v1w0_TubeRack_001_Time, FSC-A subset_CD4+.fcs"
+parse.aim.new.filename <- function(fname) {
+  base.name <- basename(as.character(fname))
+  m <- str_match(base.name, "^([A-H]\\d+)\\s+(\\d+)_([vV]\\d+[wW]\\d+)_TubeRack_(\\d+)")
+
+  out.dt <- data.table(
+    file           = base.name,
+    well           = m[, 2],
+    participant.id = normalize.participant.id(m[, 3]),
+    visit          = tolower(m[, 4]),
+    rack           = m[, 5]
   )
+  out.dt[, parsed.ok := !is.na(participant.id) & !is.na(visit)]
+  return(out.dt)
 }
 
-#' Parse filenames from FLOW/AIM wk1 20250425-0513/CD4_T_only
-#' Examples:
-#'   "export_07-V2W1.fcs"
-#'   "export_07-V2W1_unstim.fcs"
-#'   "export_63-v2w1-unstim.fcs"
-#'   "export_23.fcs"          (visit omitted in exported name -> "unspecified")
-#'   "export_23_unstim.fcs"   (visit omitted in exported name -> "unspecified")
-parse_aim_wk1_filename <- function(fname) {
-  base <- basename(as.character(fname))
-  is_unstim <- str_detect(tolower(base), "[-_]unstim\\.fcs$")
-  m_full <- str_match(base, "^export_(\\d+)[-_]([vV]\\d+[wW]\\d+)(?:[-_]unstim)?\\.fcs$")
-  m_novisit <- str_match(base, "^export_(\\d+)(?:[-_]unstim)?\\.fcs$")
+# Parse exported FCS filenames from FLOW/AIM wk1 20250425-0513/CD4_T_only.
+# Handles both "-unstim" and "_unstim", and flags files missing a visit label.
+parse.aim.wk1.filename <- function(fname) {
+  base.name <- basename(as.character(fname))
+  is.unstim <- str_detect(tolower(base.name), "[-_]unstim\\.fcs$")
 
-  raw_id <- ifelse(!is.na(m_full[, 2]), m_full[, 2], m_novisit[, 2])
-  visit <- ifelse(
-    !is.na(m_full[, 3]),
-    tolower(m_full[, 3]),
-    ifelse(!is.na(m_novisit[, 2]), "unspecified", NA_character_)
+  # Pattern with explicit visit (e.g., "export_07-V2W1_unstim.fcs")
+  m.full <- str_match(base.name, "^export_(\\d+)[-_]([vV]\\d+[wW]\\d+)(?:[-_]unstim)?\\.fcs$")
+  # Pattern missing visit label (e.g., "export_23.fcs" or "export_23_unstim.fcs")
+  m.novisit <- str_match(base.name, "^export_(\\d+)(?:[-_]unstim)?\\.fcs$")
+
+  raw.id <- ifelse(!is.na(m.full[, 2]), m.full[, 2], m.novisit[, 2])
+  visit.val <- ifelse(
+    !is.na(m.full[, 3]),
+    tolower(m.full[, 3]),
+    ifelse(!is.na(m.novisit[, 2]), "unspecified", NA_character_)
   )
 
-  tibble(
-    file = base,
-    participant_id = normalize_participant_id(raw_id),
-    visit = visit,
-    condition = ifelse(is_unstim, "unstim", "stim"),
-    parsed_ok = !is.na(raw_id) & !is.na(visit)
+  out.dt <- data.table(
+    file           = base.name,
+    participant.id = normalize.participant.id(raw.id),
+    visit          = visit.val,
+    condition      = ifelse(is.unstim, "unstim", "stim")
   )
+  out.dt[, parsed.ok := !is.na(participant.id) & !is.na(visit)]
+  return(out.dt)
 }
 
-#' Parse participant_timepoint strings from 20260311_bcells_pheno_pbs_omiq.xlsx
-#' Example: "0039_v1w1"
-parse_bcell_participant_timepoint <- function(x) {
-  s <- str_trim(as.character(x))
-  m <- str_match(s, "^(\\d+)_([vV]\\d+[wW]\\d+)$")
-  tibble(
-    raw = s,
-    participant_id = normalize_participant_id(m[, 2]),
-    visit = tolower(m[, 3]),
-    parsed_ok = !is.na(m[, 2]) & !is.na(m[, 3])
+# Parse participant_timepoint strings from B-cell OMIQ table (e.g., "0039_v1w1").
+parse.bcell.timepoint <- function(x) {
+  raw.str <- str_trim(as.character(x))
+  m <- str_match(raw.str, "^(\\d+)_([vV]\\d+[wW]\\d+)$")
+
+  out.dt <- data.table(
+    raw            = raw.str,
+    participant.id = normalize.participant.id(m[, 2]),
+    visit          = tolower(m[, 3])
   )
+  out.dt[, parsed.ok := !is.na(participant.id) & !is.na(visit)]
+  return(out.dt)
 }
 
-#' Join HLA typing map (no-header TSV) with DRB1_summary.tsv
-#' Checks DRB1*01:01 and DRB1*07:01 carrier status (2-field match).
-parse_hla_tables <- function(hla_map_df, drb1_df) {
-  if (ncol(hla_map_df) < 7) {
+# Join the no-header HLA library-to-participant map with DRB1_summary.tsv.
+# Identifies 2-field carriers of DRB1*01:01, DRB1*01:02, and DRB1*07:01.
+parse.hla.tables <- function(hla.map.dt, drb1.dt) {
+  hla.map.dt <- as.data.table(hla.map.dt)
+  drb1.dt    <- as.data.table(drb1.dt)
+
+  if (ncol(hla.map.dt) < 7L) {
     stop("HLA typing map must have at least 7 columns.")
   }
-  required_drb <- c("Sample", "DRB1_1", "DRB1_2")
-  if (!all(required_drb %in% colnames(drb1_df))) {
-    stop("DRB1 summary must contain columns: ", paste(required_drb, collapse = ", "))
+  req.cols <- c("Sample", "DRB1_1", "DRB1_2")
+  if (!all(req.cols %in% names(drb1.dt))) {
+    stop("DRB1 summary must contain columns: ", paste(req.cols, collapse = ", "))
   }
 
-  # Column 4 = numeric participant ID; Column 5 = lib_XXB
-  map_clean <- tibble(
-    raw_pid = hla_map_df[[4]],
-    lib_raw = as.character(hla_map_df[[5]])
-  ) %>%
-    mutate(
-      participant_id = normalize_participant_id(raw_pid),
-      lib_num = str_match(tolower(lib_raw), "lib[_-]?(\\d+)")[, 2]
-    ) %>%
-    filter(!is.na(participant_id), !is.na(lib_num)) %>%
-    distinct(lib_num, .keep_all = TRUE)
+  # In HLAtyping_table.tsv, col 4 is numeric participant ID and col 5 is "lib_XXB"
+  map.clean <- data.table(
+    raw.pid = hla.map.dt[[4]],
+    lib.raw = as.character(hla.map.dt[[5]])
+  )
+  map.clean[, participant.id := normalize.participant.id(raw.pid)]
+  map.clean[, lib.num := str_match(tolower(lib.raw), "lib[_-]?(\\d+)")[, 2]]
+  map.clean <- map.clean[!is.na(participant.id) & !is.na(lib.num)]
+  map.clean <- unique(map.clean, by = "lib.num")
 
-  drb_clean <- drb1_df %>%
-    mutate(
-      lib_num = str_match(tolower(as.character(Sample)), "lib[_-]?(\\d+)")[, 2]
-    ) %>%
-    filter(!is.na(lib_num)) %>%
-    distinct(lib_num, .keep_all = TRUE)
+  # Extract matching numeric library ID from DRB1_summary.tsv ("lib65R2" -> "65")
+  drb.clean <- copy(drb1.dt)
+  drb.clean[, lib.num := str_match(tolower(as.character(Sample)), "lib[_-]?(\\d+)")[, 2]]
+  drb.clean <- drb.clean[!is.na(lib.num)]
+  drb.clean <- unique(drb.clean, by = "lib.num")
 
-  joined <- map_clean %>%
-    left_join(drb_clean %>% select(lib_num, DRB1_1, DRB1_2), by = "lib_num") %>%
-    mutate(
-      allele_str = paste(coalesce(DRB1_1, ""), coalesce(DRB1_2, ""), sep = ";"),
-      hla_typed = !is.na(DRB1_1) & !str_detect(tolower(DRB1_1), "not typed"),
-      drb1_0101 = hla_typed & str_detect(allele_str, "DRB1\\*01:01"),
-      drb1_0102 = hla_typed & str_detect(allele_str, "DRB1\\*01:02"),
-      drb1_0701 = hla_typed & str_detect(allele_str, "DRB1\\*07:01"),
-      hla_drb1_alleles = ifelse(hla_typed, paste(DRB1_1, DRB1_2, sep = " / "), NA_character_)
-    ) %>%
-    select(participant_id, hla_typed, drb1_0101, drb1_0102, drb1_0701, hla_drb1_alleles) %>%
-    distinct(participant_id, .keep_all = TRUE)
+  # Left-join allele calls onto participant map
+  hla.out <- merge(
+    map.clean[, .(lib.num, participant.id)],
+    drb.clean[, .(lib.num, DRB1_1, DRB1_2)],
+    by = "lib.num",
+    all.x = TRUE
+  )
 
-  joined
+  # Combine both alleles to test carrier status cleanly
+  hla.out[, allele.str := paste(fcoalesce(DRB1_1, ""), fcoalesce(DRB1_2, ""), sep = ";")]
+  hla.out[, hla.typed  := !is.na(DRB1_1) & !str_detect(tolower(DRB1_1), "not typed")]
+  hla.out[, drb1.0101  := hla.typed & str_detect(allele.str, "DRB1\\*01:01")]
+  hla.out[, drb1.0102  := hla.typed & str_detect(allele.str, "DRB1\\*01:02")]
+  hla.out[, drb1.0701  := hla.typed & str_detect(allele.str, "DRB1\\*07:01")]
+  hla.out[, hla.drb1.alleles := ifelse(hla.typed, paste(DRB1_1, DRB1_2, sep = " / "), NA_character_)]
+
+  hla.out <- hla.out[, .(
+    participant.id, hla.typed, drb1.0101, drb1.0102, drb1.0701, hla.drb1.alleles
+  )]
+  hla.out <- unique(hla.out, by = "participant.id")
+  return(hla.out)
 }
 
-#' Return documented scRNAseq lane membership extracted from
-#' ES_HepB/20260528_hbv_pipeline.R (pending BigPurple download).
-get_documented_scrna_lanes <- function() {
-  tibble(
-    participant_id = normalize_participant_id(c(
+# Documented scRNA-seq lane membership from ES_HepB/20260528_hbv_pipeline.R
+# and verified against data/scrna_raw/manifests/HTO_taglist.csv.
+get.documented.scrna.lanes <- function() {
+  long.dt <- data.table(
+    participant.id = normalize.participant.id(c(
       # TNF/AIM Pilot resequenced (FACS & MACS lanes)
       10, 20, 33, 37, 38, 42, 43, 45, 49, 51, 55, 56,
-      # HBV1_GEMX_T & HBV1_HT_T (PBMC T + LN33 multiplexed)
+      # HBV1_GEMX_T & HBV1_HT_T (PBMC T cells; also includes LN33a/b/c)
       28, 44, 50, 51, 57,
-      # HBV2_T (PBMC T + LN58 multiplexed)
+      # HBV2_T (PBMC T cells; also includes LN58a/b/c)
       20, 33, 45, 49, 51, 56, 58,
       # LN Biopsy lanes (HBV1_LN, HBV2_LN, HBV3_LN) + HBV3_ON / HBV3_DT
       22, 29, 33, 36, 41, 43, 58, 63, 69, 76
     )),
     modality = c(
-      rep("scRNA_PBMC_TNFpilot", 12),
-      rep("scRNA_PBMC_HBV1_T", 5),
-      rep("scRNA_PBMC_HBV2_T", 7),
-      rep("scRNA_LN_biopsy", 10)
-    )
-  ) %>%
-    distinct() %>%
-    mutate(present = TRUE) %>%
-    pivot_wider(names_from = modality, values_from = present, values_fill = FALSE)
+      rep("scrna.pbmc.tnfpilot", 12L),
+      rep("scrna.pbmc.hbv1.t",   5L),
+      rep("scrna.pbmc.hbv2.t",   7L),
+      rep("scrna.ln.biopsy",     10L)
+    ),
+    present = TRUE
+  )
+  long.dt <- unique(long.dt)
+
+  # Reshape wide: one row per participant, logical flag per scRNA-seq lane group
+  wide.dt <- dcast(
+    long.dt,
+    participant.id ~ modality,
+    value.var = "present",
+    fill = FALSE
+  )
+  return(wide.dt)
 }
 
-#' Aggregate all parsed modality tables into one participant-level master matrix
-#' plus a flags table identifying mismatches, missing controls, and unmapped IDs.
-build_cohort_audit <- function(
-    elisa_df,
-    chaotropic_df = NULL,
-    olink_df = NULL,
-    hla_df = NULL,
-    pheno_df = NULL,
-    bcell_df = NULL,
-    aim_new_df = NULL,
-    aim_wk1_df = NULL,
-    scrna_df = NULL
+# Build the unified participant-level matrix, arm summary, and audit flags table.
+# Accepts NULL for any optional modality so unit tests can pass minimal inputs.
+build.cohort.audit <- function(
+    elisa.dt,
+    chaotropic.dt = NULL,
+    olink.dt      = NULL,
+    hla.dt        = NULL,
+    pheno.dt      = NULL,
+    bcell.dt      = NULL,
+    aim.new.dt    = NULL,
+    aim.wk1.dt    = NULL,
+    scrna.dt      = NULL
 ) {
-  flags <- list()
-  add_flag <- function(category, participant_id, detail) {
-    flags[[length(flags) + 1]] <<- tibble(
-      category = category,
-      participant_id = ifelse(is.na(participant_id), "UNKNOWN", as.character(participant_id)),
-      detail = as.character(detail)
+  # Small collector for data-hygiene flags raised during parsing and joining
+  flag.list <- list()
+  add.flag <- function(category, participant.id, detail) {
+    flag.list[[length(flag.list) + 1L]] <<- data.table(
+      category       = as.character(category),
+      participant.id = ifelse(is.na(participant.id), "UNKNOWN", as.character(participant.id)),
+      detail         = as.character(detail)
     )
   }
 
-  # 1. Master serology / metadata
-  elisa_clean <- elisa_df %>%
-    mutate(
-      participant_id = normalize_participant_id(Participant),
-      visit_clean = tolower(as.character(Visit))
-    )
+  # --- 1. Master serology / clinical metadata ---
+  elisa.clean <- copy(as.data.table(elisa.dt))
+  elisa.clean[, participant.id := normalize.participant.id(Participant)]
+  elisa.clean[, visit.clean    := tolower(as.character(Visit))]
 
-  if (any(is.na(elisa_clean$participant_id))) {
-    add_flag("bad_id_elisa", NA, paste(sum(is.na(elisa_clean$participant_id)), "rows failed ID normalization"))
+  n.bad.elisa <- sum(is.na(elisa.clean$participant.id))
+  if (n.bad.elisa > 0L) {
+    add.flag("bad_id_elisa", NA, paste(n.bad.elisa, "rows failed ID normalization"))
   }
 
-  elisa_std <- elisa_clean %>%
-    filter(!is.na(participant_id), !str_detect(visit_clean, "optional"))
+  # Exclude optional visits so "final" HBsAb reflects standard protocol visits
+  visit.levels <- c("v1w0", "v1w1", "v1w4", "v2w0", "v2w1", "v2w4", "v3w0", "v3w1", "v3w4")
+  elisa.std <- elisa.clean[!is.na(participant.id) & !str_detect(visit.clean, "optional")]
+  elisa.std[, visit.idx := match(visit.clean, visit.levels)]
+  setorder(elisa.std, participant.id, visit.idx)
 
-  visit_levels <- c("v1w0", "v1w1", "v1w4", "v2w0", "v2w1", "v2w4", "v3w0", "v3w1", "v3w4")
-
-  master <- elisa_std %>%
-    mutate(visit_idx = match(visit_clean, visit_levels)) %>%
-    arrange(participant_id, visit_idx) %>%
-    group_by(participant_id) %>%
-    summarise(
-      study_arm = dplyr::first(na.omit(Study.arm)),
-      status_enrollment = dplyr::first(na.omit(StatusAtEnrollment)),
-      age = dplyr::first(na.omit(Age)),
-      age_group_50 = dplyr::first(na.omit(AgeSplit50)),
-      sex = dplyr::first(na.omit(Sex)),
-      bmi = dplyr::first(na.omit(BMI)),
-      ln_biopsy_flag = any(tolower(as.character(LNBx)) %in% c("yes", "true", "1"), na.rm = TRUE),
-      elisa_n_visits = sum(!is.na(elisa.HBsAb)),
-      elisa_v1w0 = {
-        vals <- elisa.HBsAb[visit_clean == "v1w0" & !is.na(elisa.HBsAb)]
-        if (length(vals) > 0) vals[1] else NA_real_
-      },
-      elisa_final_visit = {
-        idx <- which(!is.na(elisa.HBsAb))
-        if (length(idx) > 0) visit_clean[tail(idx, 1)] else NA_character_
-      },
-      elisa_final = {
-        idx <- which(!is.na(elisa.HBsAb))
-        if (length(idx) > 0) elisa.HBsAb[tail(idx, 1)] else NA_real_
-      },
-      .groups = "drop"
-    ) %>%
-    mutate(
-      in_master_metadata = TRUE,
-      hbsab_response_cat = case_when(
-        is.na(elisa_final) ~ "Missing",
-        elisa_final >= 100 ~ "High (>=100)",
-        elisa_final >= 10  ~ "Moderate (10-99)",
-        TRUE               ~ "Low (<10)"
-      )
-    )
-
-  # Track all participant IDs seen across any modality
-  all_ids <- master$participant_id
-
-  # 2. Chaotropic avidity
-  chao_sum <- NULL
-  if (!is.null(chaotropic_df) && nrow(chaotropic_df) > 0) {
-    chao_sum <- chaotropic_df %>%
-      mutate(participant_id = normalize_participant_id(`Participant ID`)) %>%
-      filter(!is.na(participant_id), !is.na(`2M`) | !is.na(`4M`)) %>%
-      group_by(participant_id) %>%
-      summarise(
-        avidity_has_data = TRUE,
-        avidity_n_visits = n(),
-        .groups = "drop"
-      )
-    all_ids <- union(all_ids, chao_sum$participant_id)
+  # Helper to grab the first non-NA value in a group vector
+  first.non.na <- function(v) {
+    ok <- v[!is.na(v)]
+    if (length(ok) > 0L) ok[1L] else v[NA_integer_]
   }
 
-  # 3. Olink baseline proteomics
-  olink_sum <- NULL
-  if (!is.null(olink_df) && nrow(olink_df) > 0) {
-    ol_s <- olink_df %>% filter(SampleType == "SAMPLE")
-    olink_sum <- ol_s %>%
-      mutate(participant_id = normalize_participant_id(SampleID)) %>%
-      filter(!is.na(participant_id)) %>%
-      group_by(participant_id) %>%
-      summarise(
-        olink_has_v1w0 = TRUE,
-        olink_n_assays = n_distinct(Assay),
-        olink_n_non_na = sum(!is.na(QuantifiedValue)),
-        .groups = "drop"
-      )
-    if (any(is.na(normalize_participant_id(ol_s$SampleID)))) {
-      add_flag("bad_id_olink", NA, "One or more Olink SAMPLE rows failed ID normalization")
+  # Collapse longitudinal ELISA rows to one row per participant
+  master.dt <- elisa.std[, .(
+    study.arm         = first.non.na(Study.arm),
+    status.enrollment = first.non.na(StatusAtEnrollment),
+    age               = first.non.na(Age),
+    age.group.50      = first.non.na(AgeSplit50),
+    sex               = first.non.na(Sex),
+    bmi               = first.non.na(BMI),
+    ln.biopsy.flag    = any(tolower(as.character(LNBx)) %in% c("yes", "true", "1"), na.rm = TRUE),
+    elisa.n.visits    = sum(!is.na(elisa.HBsAb)),
+    elisa.v1w0 = {
+      vals <- elisa.HBsAb[visit.clean == "v1w0" & !is.na(elisa.HBsAb)]
+      if (length(vals) > 0L) vals[1L] else NA_real_
+    },
+    elisa.final.visit = {
+      idx <- which(!is.na(elisa.HBsAb))
+      if (length(idx) > 0L) visit.clean[idx[length(idx)]] else NA_character_
+    },
+    elisa.final = {
+      idx <- which(!is.na(elisa.HBsAb))
+      if (length(idx) > 0L) elisa.HBsAb[idx[length(idx)]] else NA_real_
     }
-    all_ids <- union(all_ids, olink_sum$participant_id)
+  ), by = participant.id]
+
+  master.dt[, in.master.metadata := TRUE]
+  master.dt[, hbsab.response.cat := fcase(
+    is.na(elisa.final), "Missing",
+    elisa.final >= 100, "High (>=100)",
+    elisa.final >= 10,  "Moderate (10-99)",
+    default =           "Low (<10)"
+  )]
+
+  # Track union of every participant ID appearing in ANY modality
+  all.ids <- master.dt$participant.id
+
+  # --- 2. Chaotropic avidity (2M / 4M urea) ---
+  chao.sum <- NULL
+  if (!is.null(chaotropic.dt) && nrow(chaotropic.dt) > 0L) {
+    chao.clean <- copy(as.data.table(chaotropic.dt))
+    chao.clean[, participant.id := normalize.participant.id(`Participant ID`)]
+    chao.valid <- chao.clean[!is.na(participant.id) & (!is.na(`2M`) | !is.na(`4M`))]
+
+    chao.sum <- chao.valid[, .(
+      avidity.has.data = TRUE,
+      avidity.n.visits = .N
+    ), by = participant.id]
+    all.ids <- union(all.ids, chao.sum$participant.id)
   }
 
-  # 4. Phenotyping + MHC-II Tetramers table
-  pheno_sum <- NULL
-  if (!is.null(pheno_df) && nrow(pheno_df) > 0) {
-    ph_c <- pheno_df %>%
-      mutate(
-        participant_id = normalize_participant_id(Participant),
-        visit_clean = tolower(as.character(Visit)),
-        tets_clean = as.character(Tets)
-      ) %>%
-      filter(!is.na(participant_id))
+  # --- 3. Olink baseline proteomics (v1w0; Target 48 panel) ---
+  olink.sum <- NULL
+  if (!is.null(olink.dt) && nrow(olink.dt) > 0L) {
+    ol.s <- copy(as.data.table(olink.dt))[SampleType == "SAMPLE"]
+    ol.s[, participant.id := normalize.participant.id(SampleID)]
 
-    # Flag ambiguous ?HLA entries
-    ambig <- ph_c %>% filter(str_detect(coalesce(tets_clean, ""), "\\?HLA")) %>% distinct(participant_id, tets_clean)
-    if (nrow(ambig) > 0) {
-      for (i in seq_len(nrow(ambig))) {
-        add_flag("ambiguous_tetramer_hla", ambig$participant_id[i], paste("Tets coded as", ambig$tets_clean[i]))
+    if (any(is.na(ol.s$participant.id))) {
+      add.flag("bad_id_olink", NA, "One or more Olink SAMPLE rows failed ID normalization")
+    }
+
+    olink.sum <- ol.s[!is.na(participant.id), .(
+      olink.has.v1w0 = TRUE,
+      olink.n.assays = uniqueN(Assay),
+      olink.n.non.na = sum(!is.na(QuantifiedValue))
+    ), by = participant.id]
+    all.ids <- union(all.ids, olink.sum$participant.id)
+  }
+
+  # --- 4. Ex vivo flow phenotyping & MHC-II tetramer table ---
+  pheno.sum <- NULL
+  if (!is.null(pheno.dt) && nrow(pheno.dt) > 0L) {
+    ph.c <- copy(as.data.table(pheno.dt))
+    ph.c[, participant.id := normalize.participant.id(Participant)]
+    ph.c[, visit.clean    := tolower(as.character(Visit))]
+    ph.c[, tets.clean     := as.character(Tets)]
+    ph.c <- ph.c[!is.na(participant.id)]
+
+    # Flag ambiguous "?HLA" tetramer labels for PI/Han follow-up
+    ambig.dt <- unique(ph.c[str_detect(fcoalesce(tets.clean, ""), "\\?HLA"), .(participant.id, tets.clean)])
+    if (nrow(ambig.dt) > 0L) {
+      for (i in seq_len(nrow(ambig.dt))) {
+        add.flag("ambiguous_tetramer_hla", ambig.dt$participant.id[i], paste("Tets coded as", ambig.dt$tets.clean[i]))
       }
     }
 
-    pheno_sum <- ph_c %>%
-      group_by(participant_id) %>%
-      summarise(
-        pheno_has_data = TRUE,
-        pheno_n_visits = n_distinct(visit_clean),
-        pheno_visits = paste(sort(unique(visit_clean)), collapse = ";"),
-        tet_status_table = paste(sort(unique(na.omit(tets_clean))), collapse = ";"),
-        tet_hla_matched = any(str_detect(coalesce(tets_clean, ""), "=HLA")),
-        tet_hla_mismatched = any(str_detect(coalesce(tets_clean, ""), "≠HLA|!=HLA")),
-        tet_hla_unknown = any(str_detect(coalesce(tets_clean, ""), "\\?HLA")),
-        .groups = "drop"
-      )
-    all_ids <- union(all_ids, pheno_sum$participant_id)
+    pheno.sum <- ph.c[, .(
+      pheno.has.data     = TRUE,
+      pheno.n.visits     = uniqueN(visit.clean),
+      pheno.visits       = paste(sort(unique(visit.clean)), collapse = ";"),
+      tet.status.table   = paste(sort(unique(na.omit(tets.clean))), collapse = ";"),
+      tet.hla.matched    = any(str_detect(fcoalesce(tets.clean, ""), "=HLA")),
+      tet.hla.mismatched = any(str_detect(fcoalesce(tets.clean, ""), "\u2260HLA|!=HLA")),
+      tet.hla.unknown    = any(str_detect(fcoalesce(tets.clean, ""), "\\?HLA"))
+    ), by = participant.id]
+    all.ids <- union(all.ids, pheno.sum$participant.id)
   }
 
-  # 5. B-cell pheno OMIQ table
-  bcell_sum <- NULL
-  if (!is.null(bcell_df) && nrow(bcell_df) > 0) {
-    bc_parsed <- parse_bcell_participant_timepoint(bcell_df$participant_timepoint)
-    bad_bc <- bc_parsed %>% filter(!parsed_ok)
-    if (nrow(bad_bc) > 0) {
-      add_flag("unparsed_bcell_id", NA, paste(nrow(bad_bc), "B-cell participant_timepoint entries unparsed"))
+  # --- 5. B-cell OMIQ plasmablast summary ---
+  bcell.sum <- NULL
+  if (!is.null(bcell.dt) && nrow(bcell.dt) > 0L) {
+    bc.parsed <- parse.bcell.timepoint(as.data.table(bcell.dt)$participant_timepoint)
+    bad.bc <- bc.parsed[parsed.ok == FALSE]
+    if (nrow(bad.bc) > 0L) {
+      add.flag("unparsed_bcell_id", NA, paste(nrow(bad.bc), "B-cell participant_timepoint entries unparsed:", paste(bad.bc$raw, collapse = ", ")))
     }
-    bcell_sum <- bc_parsed %>%
-      filter(parsed_ok) %>%
-      group_by(participant_id) %>%
-      summarise(
-        bcell_omiq_has_data = TRUE,
-        bcell_omiq_n_visits = n_distinct(visit),
-        .groups = "drop"
-      )
-    all_ids <- union(all_ids, bcell_sum$participant_id)
+
+    bcell.sum <- bc.parsed[parsed.ok == TRUE, .(
+      bcell.omiq.has.data = TRUE,
+      bcell.omiq.n.visits = uniqueN(visit)
+    ), by = participant.id]
+    all.ids <- union(all.ids, bcell.sum$participant.id)
   }
 
-  # 6. AIM new (Mar 2026 longitudinal timecourse)
-  aim_new_sum <- NULL
-  if (!is.null(aim_new_df) && nrow(aim_new_df) > 0) {
-    bad_an <- aim_new_df %>% filter(!parsed_ok)
-    if (nrow(bad_an) > 0) {
-      for (f in bad_an$file) add_flag("unparsed_aim_new_file", NA, f)
+  # --- 6. AIM Flow 2026 full longitudinal timecourse ---
+  aim.new.sum <- NULL
+  if (!is.null(aim.new.dt) && nrow(aim.new.dt) > 0L) {
+    an.dt <- as.data.table(aim.new.dt)
+    bad.an <- an.dt[parsed.ok == FALSE]
+    if (nrow(bad.an) > 0L) {
+      for (f in bad.an$file) add.flag("unparsed_aim_new_file", NA, f)
     }
-    aim_new_sum <- aim_new_df %>%
-      filter(parsed_ok) %>%
-      group_by(participant_id) %>%
-      summarise(
-        aim_timecourse_has_data = TRUE,
-        aim_timecourse_n_visits = n_distinct(visit),
-        aim_timecourse_visits = paste(sort(unique(visit)), collapse = ";"),
-        aim_timecourse_racks = paste(sort(unique(rack)), collapse = ";"),
-        .groups = "drop"
-      )
-    all_ids <- union(all_ids, aim_new_sum$participant_id)
+
+    aim.new.sum <- an.dt[parsed.ok == TRUE, .(
+      aim.timecourse.has.data = TRUE,
+      aim.timecourse.n.visits = uniqueN(visit),
+      aim.timecourse.visits   = paste(sort(unique(visit)), collapse = ";"),
+      aim.timecourse.racks    = paste(sort(unique(rack)), collapse = ";")
+    ), by = participant.id]
+    all.ids <- union(all.ids, aim.new.sum$participant.id)
   }
 
-  # 7. AIM wk1 (Apr-May 2025 stim + unstim)
-  aim_wk1_sum <- NULL
-  if (!is.null(aim_wk1_df) && nrow(aim_wk1_df) > 0) {
-    bad_aw <- aim_wk1_df %>% filter(!parsed_ok)
-    if (nrow(bad_aw) > 0) {
-      for (f in bad_aw$file) add_flag("unparsed_aim_wk1_file", NA, f)
+  # --- 7. AIM Flow 2025 wk1 cohort (stim + unstim controls) ---
+  aim.wk1.sum <- NULL
+  if (!is.null(aim.wk1.dt) && nrow(aim.wk1.dt) > 0L) {
+    aw.dt <- as.data.table(aim.wk1.dt)
+    bad.aw <- aw.dt[parsed.ok == FALSE]
+    if (nrow(bad.aw) > 0L) {
+      for (f in bad.aw$file) add.flag("unparsed_aim_wk1_file", NA, f)
     }
-    unspec <- aim_wk1_df %>% filter(parsed_ok, visit == "unspecified") %>% distinct(participant_id, file)
-    if (nrow(unspec) > 0) {
-      for (i in seq_len(nrow(unspec))) {
-        add_flag("aim_wk1_missing_visit_label", unspec$participant_id[i], unspec$file[i])
+
+    unspec.dt <- unique(aw.dt[parsed.ok == TRUE & visit == "unspecified", .(participant.id, file)])
+    if (nrow(unspec.dt) > 0L) {
+      for (i in seq_len(nrow(unspec.dt))) {
+        add.flag("aim_wk1_missing_visit_label", unspec.dt$participant.id[i], unspec.dt$file[i])
       }
     }
-    aim_wk1_sum <- aim_wk1_df %>%
-      filter(parsed_ok) %>%
-      group_by(participant_id) %>%
-      summarise(
-        aim_wk1_has_data = TRUE,
-        aim_wk1_n_stim = sum(condition == "stim"),
-        aim_wk1_n_unstim = sum(condition == "unstim"),
-        aim_wk1_has_paired_unstim = any(condition == "stim") & any(condition == "unstim"),
-        aim_wk1_files_visits = paste(sort(unique(paste0(visit, "_", condition))), collapse = ";"),
-        .groups = "drop"
-      )
-    missing_unstim <- aim_wk1_sum %>% filter(!aim_wk1_has_paired_unstim)
-    if (nrow(missing_unstim) > 0) {
-      for (pid in missing_unstim$participant_id) {
-        add_flag("aim_wk1_no_unstim_control", pid, "Stim file present without paired unstim FCS in CD4_T_only")
+
+    aim.wk1.sum <- aw.dt[parsed.ok == TRUE, .(
+      aim.wk1.has.data          = TRUE,
+      aim.wk1.n.stim            = sum(condition == "stim"),
+      aim.wk1.n.unstim          = sum(condition == "unstim"),
+      aim.wk1.has.paired.unstim = any(condition == "stim") & any(condition == "unstim"),
+      aim.wk1.files.visits      = paste(sort(unique(paste0(visit, "_", condition))), collapse = ";")
+    ), by = participant.id]
+
+    no.unstim.ids <- aim.wk1.sum[aim.wk1.has.paired.unstim == FALSE, participant.id]
+    if (length(no.unstim.ids) > 0L) {
+      for (pid in no.unstim.ids) {
+        add.flag("aim_wk1_no_unstim_control", pid, "Stim file present without paired unstim FCS in CD4_T_only")
       }
     }
-    all_ids <- union(all_ids, aim_wk1_sum$participant_id)
+    all.ids <- union(all.ids, aim.wk1.sum$participant.id)
   }
 
-  # 8. HLA & scRNAseq lanes
-  if (!is.null(hla_df) && nrow(hla_df) > 0) {
-    all_ids <- union(all_ids, hla_df$participant_id)
+  # --- 8. Register IDs from HLA and scRNA-seq tables ---
+  if (!is.null(hla.dt) && nrow(hla.dt) > 0L)     all.ids <- union(all.ids, as.data.table(hla.dt)$participant.id)
+  if (!is.null(scrna.dt) && nrow(scrna.dt) > 0L) all.ids <- union(all.ids, as.data.table(scrna.dt)$participant.id)
+
+  # --- 9. Full outer join onto canonical participant ID spine ---
+  out.dt <- data.table(participant.id = sort(unique(na.omit(all.ids))))
+  out.dt <- merge(out.dt, master.dt, by = "participant.id", all.x = TRUE)
+  out.dt[is.na(in.master.metadata), in.master.metadata := FALSE]
+
+  # Helper to left-join optional tables cleanly
+  opt.tables <- list(chao.sum, olink.sum, hla.dt, pheno.sum, bcell.sum, aim.new.sum, aim.wk1.sum, scrna.dt)
+  for (tbl in opt.tables) {
+    if (!is.null(tbl) && nrow(tbl) > 0L) {
+      out.dt <- merge(out.dt, as.data.table(tbl), by = "participant.id", all.x = TRUE)
+    }
   }
-  if (!is.null(scrna_df) && nrow(scrna_df) > 0) {
-    all_ids <- union(all_ids, scrna_df$participant_id)
-  }
 
-  # Build full outer participant matrix
-  out <- tibble(participant_id = sort(unique(na.omit(all_ids)))) %>%
-    left_join(master, by = "participant_id") %>%
-    mutate(in_master_metadata = coalesce(in_master_metadata, FALSE))
-
-  if (!is.null(chao_sum))   out <- left_join(out, chao_sum, by = "participant_id")
-  if (!is.null(olink_sum))  out <- left_join(out, olink_sum, by = "participant_id")
-  if (!is.null(hla_df))     out <- left_join(out, hla_df, by = "participant_id")
-  if (!is.null(pheno_sum))  out <- left_join(out, pheno_sum, by = "participant_id")
-  if (!is.null(bcell_sum))  out <- left_join(out, bcell_sum, by = "participant_id")
-  if (!is.null(aim_new_sum)) out <- left_join(out, aim_new_sum, by = "participant_id")
-  if (!is.null(aim_wk1_sum)) out <- left_join(out, aim_wk1_sum, by = "participant_id")
-  if (!is.null(scrna_df))   out <- left_join(out, scrna_df, by = "participant_id")
-
-  # Coalesce logical flags to FALSE
-  bool_cols <- c(
-    "ln_biopsy_flag", "avidity_has_data", "olink_has_v1w0", "hla_typed",
-    "drb1_0101", "drb1_0102", "drb1_0701", "pheno_has_data",
-    "tet_hla_matched", "tet_hla_mismatched", "tet_hla_unknown",
-    "bcell_omiq_has_data", "aim_timecourse_has_data", "aim_wk1_has_data",
-    "aim_wk1_has_paired_unstim",
-    "scRNA_PBMC_TNFpilot", "scRNA_PBMC_HBV1_T", "scRNA_PBMC_HBV2_T", "scRNA_LN_biopsy"
+  # Replace NA with FALSE for all logical presence/carrier indicator columns
+  bool.cols <- c(
+    "ln.biopsy.flag", "avidity.has.data", "olink.has.v1w0", "hla.typed",
+    "drb1.0101", "drb1.0102", "drb1.0701", "pheno.has.data",
+    "tet.hla.matched", "tet.hla.mismatched", "tet.hla.unknown",
+    "bcell.omiq.has.data", "aim.timecourse.has.data", "aim.wk1.has.data",
+    "aim.wk1.has.paired.unstim",
+    "scrna.pbmc.tnfpilot", "scrna.pbmc.hbv1.t", "scrna.pbmc.hbv2.t", "scrna.ln.biopsy"
   )
-  for (col in intersect(bool_cols, colnames(out))) {
-    out[[col]] <- coalesce(out[[col]], FALSE)
+  for (col in intersect(bool.cols, names(out.dt))) {
+    set(out.dt, i = which(is.na(out.dt[[col]])), j = col, value = FALSE)
   }
 
-  # Flag participants found in assays but missing from master ELISA metadata
-  orphans <- out %>% filter(!in_master_metadata)
-  if (nrow(orphans) > 0) {
-    for (pid in orphans$participant_id) {
-      add_flag("missing_from_master_metadata", pid, "Present in downstream assay file(s) but absent from elisa_mergeMeta")
+  # Flag any participants found in assay tables but missing from master ELISA metadata
+  orphan.ids <- out.dt[in.master.metadata == FALSE, participant.id]
+  if (length(orphan.ids) > 0L) {
+    for (pid in orphan.ids) {
+      add.flag("missing_from_master_metadata", pid, "Present in downstream assay file(s) but absent from elisa_mergeMeta")
     }
   }
 
-  # Flag HLA vs Tetramer coding discrepancies (e.g., HLA DRB1*07:01 vs pheno Tets)
-  if (all(c("drb1_0701", "tet_hla_unknown", "tet_hla_matched", "tet_hla_mismatched") %in% colnames(out))) {
-    check_mismatch <- out %>% filter(drb1_0701 & tet_hla_mismatched & !tet_hla_matched)
-    if (nrow(check_mismatch) > 0) {
-      for (pid in check_mismatch$participant_id) {
-        add_flag("hla_vs_tet_mismatch", pid, "HLA typing shows DRB1*07:01 but pheno table labels Tets as mismatched only")
+  # Flag HLA vs pheno tetramer label mismatches (e.g., typed DRB1*07:01 marked mismatched)
+  if (all(c("drb1.0701", "tet.hla.matched", "tet.hla.mismatched") %in% names(out.dt))) {
+    mismatch.ids <- out.dt[drb1.0701 == TRUE & tet.hla.mismatched == TRUE & tet.hla.matched == FALSE, participant.id]
+    if (length(mismatch.ids) > 0L) {
+      for (pid in mismatch.ids) {
+        add.flag("hla_vs_tet_mismatch", pid, "HLA typing shows DRB1*07:01 but pheno table labels Tets as mismatched only")
       }
     }
   }
 
-  # Flag multi-modality overlap count
-  mod_cols <- intersect(
-    c("olink_has_v1w0", "avidity_has_data", "aim_timecourse_has_data", "aim_wk1_has_data",
-      "pheno_has_data", "tet_hla_matched", "scRNA_PBMC_TNFpilot", "scRNA_PBMC_HBV1_T",
-      "scRNA_PBMC_HBV2_T", "scRNA_LN_biopsy"),
-    colnames(out)
-  )
-  out <- out %>%
-    mutate(
-      any_pbmc_scrna = coalesce(if ("scRNA_PBMC_TNFpilot" %in% colnames(.)) scRNA_PBMC_TNFpilot else FALSE, FALSE) |
-        coalesce(if ("scRNA_PBMC_HBV1_T" %in% colnames(.)) scRNA_PBMC_HBV1_T else FALSE, FALSE) |
-        coalesce(if ("scRNA_PBMC_HBV2_T" %in% colnames(.)) scRNA_PBMC_HBV2_T else FALSE, FALSE),
-      any_aim_flow = coalesce(if ("aim_timecourse_has_data" %in% colnames(.)) aim_timecourse_has_data else FALSE, FALSE) |
-        coalesce(if ("aim_wk1_has_data" %in% colnames(.)) aim_wk1_has_data else FALSE, FALSE),
-      n_core_modalities = rowSums(across(all_of(intersect(
-        c("olink_has_v1w0", "any_aim_flow", "pheno_has_data", "any_pbmc_scrna", "scRNA_LN_biopsy"),
-        colnames(.)
-      ))))
-    )
-
-  # Summary by study arm (safe even when optional modality tables are NULL)
-  safe_sum_col <- function(df, col) {
-    if (col %in% colnames(df)) sum(coalesce(df[[col]], FALSE)) else 0L
+  # Helper that safely reads a logical column (returns FALSE vector if absent)
+  safe.bool <- function(dt, col) {
+    if (col %in% names(dt)) fcoalesce(dt[[col]], FALSE) else rep(FALSE, nrow(dt))
   }
-  arm_summary <- out %>%
-    mutate(study_arm_display = coalesce(study_arm, "Not in master metadata")) %>%
-    group_by(study_arm_display) %>%
-    group_modify(~ tibble(
-      n_participants = nrow(.x),
-      n_elisa = sum(!is.na(.x$elisa_final)),
-      n_avidity = safe_sum_col(.x, "avidity_has_data"),
-      n_olink_v1w0 = safe_sum_col(.x, "olink_has_v1w0"),
-      n_hla_typed = safe_sum_col(.x, "hla_typed"),
-      n_drb1_0701 = safe_sum_col(.x, "drb1_0701"),
-      n_drb1_0101 = safe_sum_col(.x, "drb1_0101"),
-      n_drb1_0102 = safe_sum_col(.x, "drb1_0102"),
-      n_pheno = safe_sum_col(.x, "pheno_has_data"),
-      n_tet_matched = safe_sum_col(.x, "tet_hla_matched"),
-      n_tet_mismatched = safe_sum_col(.x, "tet_hla_mismatched"),
-      n_tet_unknown = safe_sum_col(.x, "tet_hla_unknown"),
-      n_bcell_omiq = safe_sum_col(.x, "bcell_omiq_has_data"),
-      n_aim_timecourse_2026 = safe_sum_col(.x, "aim_timecourse_has_data"),
-      n_aim_wk1_2025 = safe_sum_col(.x, "aim_wk1_has_data"),
-      n_aim_wk1_paired_unstim = safe_sum_col(.x, "aim_wk1_has_paired_unstim"),
-      n_any_aim_flow = safe_sum_col(.x, "any_aim_flow"),
-      n_scrna_pbmc_any = safe_sum_col(.x, "any_pbmc_scrna"),
-      n_scrna_pbmc_tnf_pilot = safe_sum_col(.x, "scRNA_PBMC_TNFpilot"),
-      n_scrna_pbmc_hbv1_t = safe_sum_col(.x, "scRNA_PBMC_HBV1_T"),
-      n_scrna_pbmc_hbv2_t = safe_sum_col(.x, "scRNA_PBMC_HBV2_T"),
-      n_scrna_ln_biopsy = safe_sum_col(.x, "scRNA_LN_biopsy")
-    )) %>%
-    ungroup()
 
-  flags_df <- if (length(flags) > 0) bind_rows(flags) else tibble(category = character(0), participant_id = character(0), detail = character(0))
+  # Composite modality indicators
+  out.dt[, any.pbmc.scrna := safe.bool(out.dt, "scrna.pbmc.tnfpilot") |
+           safe.bool(out.dt, "scrna.pbmc.hbv1.t") |
+           safe.bool(out.dt, "scrna.pbmc.hbv2.t")]
+  out.dt[, any.aim.flow   := safe.bool(out.dt, "aim.timecourse.has.data") |
+           safe.bool(out.dt, "aim.wk1.has.data")]
 
-  list(
-    matrix = out,
-    summary_by_arm = arm_summary,
-    flags = flags_df
-  )
-}
+  # Count how many of the 5 core modalities each participant has
+  core.cols <- c("olink.has.v1w0", "any.aim.flow", "pheno.has.data", "any.pbmc.scrna", "scrna.ln.biopsy")
+  core.present <- intersect(core.cols, names(out.dt))
+  out.dt[, n.core.modalities := rowSums(.SD), .SDcols = core.present]
 
-# ------------------------------------------------------------------------------
-# Main execution (runs only when executed directly, not when sourced)
-# ------------------------------------------------------------------------------
-run_cohort_audit <- function(
-    hub_dir = "E:/HBV vaccine/R analysis/HBV_analysis_complete",
-    hbv_root = "E:/HBV vaccine"
-) {
-  elisa_path <- file.path(hub_dir, "outs/elisa_mergeMeta_with_offsetVisitDates.rds")
-  olink_path <- file.path(hub_dir, "data/PRL_HC_1849_Extended_Report.csv")
-  pheno_path <- file.path(hub_dir, "data/20260320Pheno_cleandata_table_xy.xls")
-  bcell_path <- file.path(hub_dir, "data/20260311_bcells_pheno_pbs_omiq.xlsx")
-  chao_path  <- file.path(hbv_root, "Xiaomin Yao/Herati Lab/HBV/ELISA/20250706_Mastersheet_meta with ELISA upto 90 v1w0_traditional plus chaotropic.xlsx")
-  hla_map_path <- file.path(hbv_root, "HLAtyping_table.tsv")
-  drb1_path    <- file.path(hbv_root, "Xiaomin Yao/Herati Lab/HBV/HLA/HLAresult/DRB1_summary.tsv")
-  aim_new_dir  <- file.path(hbv_root, "Xiaomin Yao/Herati Lab/HBV/FLOW/AIM new/exported_clean_AIM/CD4_T_only")
-  aim_wk1_dir  <- file.path(hbv_root, "Xiaomin Yao/Herati Lab/HBV/FLOW/AIM wk1 20250425-0513/CD4_T_only")
+  # --- 10. Arm-level summary table ---
+  safe.sum <- function(dt, col) {
+    if (col %in% names(dt)) sum(fcoalesce(dt[[col]], FALSE)) else 0L
+  }
 
-  elisa_df <- readRDS(elisa_path)
-  olink_df <- read_csv(olink_path, show_col_types = FALSE)
-  pheno_df <- suppressMessages(read_xls(pheno_path))
-  bcell_df <- read_excel(bcell_path)
-  chao_df  <- read_excel(chao_path)
+  out.dt[, study.arm.display := fcoalesce(study.arm, "Not in master metadata")]
+  summary.dt <- out.dt[, .(
+    n.participants          = .N,
+    n.elisa                 = sum(!is.na(elisa.final)),
+    n.avidity               = safe.sum(.SD, "avidity.has.data"),
+    n.olink.v1w0            = safe.sum(.SD, "olink.has.v1w0"),
+    n.hla.typed             = safe.sum(.SD, "hla.typed"),
+    n.drb1.0701             = safe.sum(.SD, "drb1.0701"),
+    n.drb1.0101             = safe.sum(.SD, "drb1.0101"),
+    n.drb1.0102             = safe.sum(.SD, "drb1.0102"),
+    n.pheno                 = safe.sum(.SD, "pheno.has.data"),
+    n.tet.matched           = safe.sum(.SD, "tet.hla.matched"),
+    n.tet.mismatched        = safe.sum(.SD, "tet.hla.mismatched"),
+    n.tet.unknown           = safe.sum(.SD, "tet.hla.unknown"),
+    n.bcell.omiq            = safe.sum(.SD, "bcell.omiq.has.data"),
+    n.aim.timecourse.2026   = safe.sum(.SD, "aim.timecourse.has.data"),
+    n.aim.wk1.2025          = safe.sum(.SD, "aim.wk1.has.data"),
+    n.aim.wk1.paired.unstim = safe.sum(.SD, "aim.wk1.has.paired.unstim"),
+    n.any.aim.flow          = safe.sum(.SD, "any.aim.flow"),
+    n.scrna.pbmc.any        = safe.sum(.SD, "any.pbmc.scrna"),
+    n.scrna.pbmc.tnf.pilot  = safe.sum(.SD, "scrna.pbmc.tnfpilot"),
+    n.scrna.pbmc.hbv1.t     = safe.sum(.SD, "scrna.pbmc.hbv1.t"),
+    n.scrna.pbmc.hbv2.t     = safe.sum(.SD, "scrna.pbmc.hbv2.t"),
+    n.scrna.ln.biopsy       = safe.sum(.SD, "scrna.ln.biopsy")
+  ), by = study.arm.display]
+  out.dt[, study.arm.display := NULL]
 
-  hla_map_df <- read_tsv(hla_map_path, col_names = FALSE, show_col_types = FALSE)
-  drb1_df    <- read_tsv(drb1_path, show_col_types = FALSE)
-  hla_df     <- parse_hla_tables(hla_map_df, drb1_df)
-
-  aim_new_files <- list.files(aim_new_dir, pattern = "\\.fcs$", full.names = FALSE)
-  aim_new_df    <- parse_aim_new_filename(aim_new_files)
-
-  aim_wk1_files <- list.files(aim_wk1_dir, pattern = "\\.fcs$", full.names = FALSE)
-  aim_wk1_df    <- parse_aim_wk1_filename(aim_wk1_files)
-
-  scrna_df <- get_documented_scrna_lanes()
-
-  res <- build_cohort_audit(
-    elisa_df = elisa_df,
-    chaotropic_df = chao_df,
-    olink_df = olink_df,
-    hla_df = hla_df,
-    pheno_df = pheno_df,
-    bcell_df = bcell_df,
-    aim_new_df = aim_new_df,
-    aim_wk1_df = aim_wk1_df,
-    scrna_df = scrna_df
-  )
-
-  out_dir <- file.path(hub_dir, "outs")
-  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
-
-  write_csv(res$matrix, file.path(out_dir, "master_participant_modality_matrix.csv"))
-  write_csv(res$summary_by_arm, file.path(out_dir, "cohort_modality_summary_by_arm.csv"))
-  write_csv(res$flags, file.path(out_dir, "cohort_audit_flags.csv"))
-
-  cat("=== COHORT INVENTORY AUDIT COMPLETE ===\n")
-  cat("Total unique participants (union across all sources):", nrow(res$matrix), "\n")
-  cat("Outputs written to:", out_dir, "\n\n")
-  print(as.data.frame(res$summary_by_arm), row.names = FALSE)
-  cat("\n=== AUDIT FLAGS SUMMARY ===\n")
-  if (nrow(res$flags) > 0) {
-    print(as.data.frame(res$flags %>% count(category, name = "count")), row.names = FALSE)
+  flags.dt <- if (length(flag.list) > 0L) {
+    rbindlist(flag.list)
   } else {
-    cat("No audit flags raised.\n")
+    data.table(category = character(0), participant.id = character(0), detail = character(0))
   }
-  invisible(res)
+
+  return(list(
+    matrix.dt  = out.dt,
+    summary.dt = summary.dt,
+    flags.dt   = flags.dt
+  ))
 }
-
 ```
 
-## Run Audit
+---
 
-```{r run-audit}
-audit_res <- run_cohort_audit(
-  hub_dir = params$hub_dir,
-  hbv_root = params$hbv_root
+## 2. Load Each Raw Data Source (With Quick Sanity-Check Table)
+
+Every source is loaded into its own `data.table` so you can click and inspect it directly in RStudio's Environment pane.
+
+```{r load-sources}
+# File paths built from YAML params (easy to update later if S:\ is added)
+elisa.path   <- file.path(params$hub.dir, "outs/elisa_mergeMeta_with_offsetVisitDates.rds")
+olink.path   <- file.path(params$hub.dir, "data/PRL_HC_1849_Extended_Report.csv")
+pheno.path   <- file.path(params$hub.dir, "data/20260320Pheno_cleandata_table_xy.xls")
+bcell.path   <- file.path(params$hub.dir, "data/20260311_bcells_pheno_pbs_omiq.xlsx")
+chao.path    <- file.path(params$hbv.root, "Xiaomin Yao/Herati Lab/HBV/ELISA/20250706_Mastersheet_meta with ELISA upto 90 v1w0_traditional plus chaotropic.xlsx")
+hla.map.path <- file.path(params$hbv.root, "HLAtyping_table.tsv")
+drb1.path    <- file.path(params$hbv.root, "Xiaomin Yao/Herati Lab/HBV/HLA/HLAresult/DRB1_summary.tsv")
+aim.new.dir  <- file.path(params$hbv.root, "Xiaomin Yao/Herati Lab/HBV/FLOW/AIM new/exported_clean_AIM/CD4_T_only")
+aim.wk1.dir  <- file.path(params$hbv.root, "Xiaomin Yao/Herati Lab/HBV/FLOW/AIM wk1 20250425-0513/CD4_T_only")
+
+# Read tabular sources into data.table objects
+elisa.dt   <- as.data.table(readRDS(elisa.path))
+olink.dt   <- fread(olink.path)
+pheno.dt   <- as.data.table(suppressMessages(read_xls(pheno.path)))
+bcell.dt   <- as.data.table(read_excel(bcell.path))
+chao.dt    <- as.data.table(read_excel(chao.path))
+
+# Read HLA map (no header row) and DRB1 calls, then parse carrier flags
+hla.map.dt <- fread(hla.map.path, header = FALSE)
+drb1.dt    <- fread(drb1.path)
+hla.dt     <- parse.hla.tables(hla.map.dt, drb1.dt)
+
+# List and parse FCS filenames from both AIM flow folders (read-only)
+aim.new.files <- list.files(aim.new.dir, pattern = "\\.fcs$", full.names = FALSE)
+aim.new.dt    <- parse.aim.new.filename(aim.new.files)
+
+aim.wk1.files <- list.files(aim.wk1.dir, pattern = "\\.fcs$", full.names = FALSE)
+aim.wk1.dt    <- parse.aim.wk1.filename(aim.wk1.files)
+
+# Load documented scRNA-seq lane membership (TNF pilot, HBV1_T, HBV2_T, LN)
+scrna.dt <- get.documented.scrna.lanes()
+
+# Print a compact input-check table so you can verify every file loaded cleanly
+source.check.dt <- data.table(
+  Source = c(
+    "Master ELISA/Metadata (RDS)",
+    "Chaotropic Avidity (XLSX)",
+    "Olink Proteomics (CSV, SAMPLE only)",
+    "HLA-DRB1 Parsed Table",
+    "Ex Vivo Pheno & Tetramers (XLS)",
+    "B-cell OMIQ Summary (XLSX)",
+    "AIM Flow 2026 Timecourse (FCS names)",
+    "AIM Flow 2025 wk1 (FCS names)",
+    "scRNA-seq Lanes (Manifest)"
+  ),
+  Rows = c(
+    nrow(elisa.dt),
+    nrow(chao.dt),
+    nrow(olink.dt[SampleType == "SAMPLE"]),
+    nrow(hla.dt),
+    nrow(pheno.dt),
+    nrow(bcell.dt),
+    nrow(aim.new.dt),
+    nrow(aim.wk1.dt),
+    nrow(scrna.dt)
+  ),
+  Cols = c(
+    ncol(elisa.dt),
+    ncol(chao.dt),
+    ncol(olink.dt),
+    ncol(hla.dt),
+    ncol(pheno.dt),
+    ncol(bcell.dt),
+    ncol(aim.new.dt),
+    ncol(aim.wk1.dt),
+    ncol(scrna.dt)
+  ),
+  Notes = c(
+    paste(uniqueN(elisa.dt$Participant), "unique participants"),
+    paste(sum(!is.na(chao.dt$`2M`) | !is.na(chao.dt$`4M`)), "rows with 2M/4M avidity"),
+    paste(uniqueN(olink.dt[SampleType == "SAMPLE", SampleID]), "subjects x", uniqueN(olink.dt$Assay), "assays"),
+    paste(sum(hla.dt$hla.typed), "typed;", sum(hla.dt$drb1.0701), "DRB1*07:01;", sum(hla.dt$drb1.0101), "DRB1*01:01"),
+    paste(uniqueN(pheno.dt$Participant), "unique participants across", uniqueN(pheno.dt$Visit), "visits"),
+    paste(uniqueN(bcell.dt$participant_timepoint), "participant-timepoints"),
+    paste(sum(aim.new.dt$parsed.ok), "parsed /", nrow(aim.new.dt), "files"),
+    paste(sum(aim.wk1.dt$parsed.ok), "parsed /", nrow(aim.wk1.dt), "files"),
+    paste(nrow(scrna.dt), "unique PBMC or LN scRNA-seq donors")
+  )
 )
+
+kable(source.check.dt, caption = "Step 2 — Input File Sanity Check")
 ```
 
-## Coverage Summary by Study Arm
+---
 
-```{r summary-table}
-knitr::kable(audit_res$summary_by_arm)
+## 3. Build Master Participant × Modality Matrix
+
+```{r build-audit}
+audit.res <- build.cohort.audit(
+  elisa.dt      = elisa.dt,
+  chaotropic.dt = chao.dt,
+  olink.dt      = olink.dt,
+  hla.dt        = hla.dt,
+  pheno.dt      = pheno.dt,
+  bcell.dt      = bcell.dt,
+  aim.new.dt    = aim.new.dt,
+  aim.wk1.dt    = aim.wk1.dt,
+  scrna.dt      = scrna.dt
+)
+
+matrix.dt  <- audit.res$matrix.dt
+summary.dt <- audit.res$summary.dt
+flags.dt   <- audit.res$flags.dt
+
+cat("Total unique participants (union across all sources):", nrow(matrix.dt), "\n")
+cat("Participants missing from master ELISA metadata     :", sum(!matrix.dt$in.master.metadata), "\n")
+cat("Total data-hygiene flags raised                     :", nrow(flags.dt), "\n")
 ```
 
-## Data-Hygiene Flags
+### Cohort Overview: Enrollment, Response Category & Age
 
-```{r flags-table}
-knitr::kable(audit_res$flags)
+```{r plot-cohort-overview, fig.width=11, fig.height=4.5}
+# Panel A: Count of participants by study arm and final HBsAb category
+resp.counts <- matrix.dt[, .N, by = .(study.arm, hbsab.response.cat)]
+resp.counts[, hbsab.response.cat := factor(
+  hbsab.response.cat,
+  levels = c("High (>=100)", "Moderate (10-99)", "Low (<10)", "Missing")
+)]
+
+p.resp <- ggplot(resp.counts, aes(x = study.arm, y = N, fill = hbsab.response.cat)) +
+  geom_col(color = "white", width = 0.7) +
+  geom_text(
+    aes(label = N),
+    position = position_stack(vjust = 0.5),
+    color = "white", fontface = "bold", size = 3.8
+  ) +
+  scale_fill_manual(values = resp.colors, name = "Final HBsAb") +
+  labs(title = "Final HBsAb Category by Arm", x = NULL, y = "Participants (n)") +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+# Panel B: Age distribution across study arms (dashed line = age 50 split)
+p.age <- ggplot(matrix.dt[!is.na(age)], aes(x = study.arm, y = age, fill = study.arm)) +
+  geom_boxplot(alpha = 0.55, outlier.shape = NA, width = 0.55) +
+  geom_jitter(width = 0.15, size = 2, alpha = 0.8, shape = 21, color = "black") +
+  geom_hline(yintercept = 50, linetype = "dashed", color = "firebrick3", linewidth = 0.7) +
+  scale_fill_manual(values = arm.colors, guide = "none") +
+  labs(
+    title = "Age Distribution by Arm",
+    subtitle = "Dashed line = age 50 threshold",
+    x = NULL, y = "Age (years)"
+  ) +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+p.resp + p.age
+```
+
+### Sample Preview of the Master Matrix (First 12 Rows, Key Columns)
+
+```{r preview-matrix}
+preview.cols <- c(
+  "participant.id", "study.arm", "age", "sex", "elisa.final", "hbsab.response.cat",
+  "olink.has.v1w0", "avidity.has.data", "hla.typed", "any.aim.flow",
+  "pheno.has.data", "tet.hla.matched", "any.pbmc.scrna", "scrna.ln.biopsy"
+)
+kable(head(matrix.dt[, ..preview.cols], 12L), caption = "Preview — First 12 Participants in matrix.dt")
+```
+
+---
+
+## 4. Visual Coverage Map (All 100 Participants × Every Modality)
+
+Each column below is one participant (ordered by final HBsAb within each study arm), and each row is one assay/modality. Blue = present; light grey = absent. This makes sample gaps and multi-modal overlaps immediately visible.
+
+```{r plot-coverage-heatmap, fig.width=12, fig.height=5.8}
+# Select logical modality columns to display in the coverage map
+map.cols <- c(
+  "avidity.has.data"        = "Avidity (2M/4M)",
+  "olink.has.v1w0"          = "Olink v1w0 (48-plex)",
+  "hla.typed"               = "HLA-DRB1 Typed",
+  "pheno.has.data"          = "Ex Vivo Flow Pheno",
+  "bcell.omiq.has.data"     = "B-cell OMIQ",
+  "tet.hla.matched"         = "Tetramer (=HLA)",
+  "aim.wk1.has.data"        = "AIM 2025 wk1",
+  "aim.wk1.has.paired.unstim" = "AIM 2025 w/ Unstim",
+  "aim.timecourse.has.data" = "AIM 2026 Timecourse",
+  "scrna.pbmc.tnfpilot"     = "scRNA PBMC TNFpilot",
+  "scrna.pbmc.hbv1.t"       = "scRNA PBMC HBV1_T",
+  "scrna.pbmc.hbv2.t"       = "scRNA PBMC HBV2_T",
+  "scrna.ln.biopsy"         = "scRNA LN Biopsy"
+)
+
+# Order participants within each arm from highest to lowest final HBsAb
+heat.wide <- copy(matrix.dt)
+setorder(heat.wide, study.arm, -elisa.final, participant.id)
+pid.order <- heat.wide$participant.id
+
+# Reshape wide -> long for ggplot geom_tile()
+heat.long <- melt(
+  heat.wide,
+  id.vars = c("participant.id", "study.arm", "hbsab.response.cat"),
+  measure.vars = names(map.cols),
+  variable.name = "modality.key",
+  value.name = "present"
+)
+heat.long[, participant.id := factor(participant.id, levels = pid.order)]
+heat.long[, modality.label := factor(
+  map.cols[as.character(modality.key)],
+  levels = rev(unname(map.cols))
+)]
+heat.long[, status := ifelse(present == TRUE, "Available", "Missing")]
+
+ggplot(heat.long, aes(x = participant.id, y = modality.label, fill = status)) +
+  geom_tile(color = "white", linewidth = 0.25) +
+  facet_grid(. ~ study.arm, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = c("Available" = "#2C7BB6", "Missing" = "grey92"), name = NULL) +
+  labs(
+    title = "Participant × Modality Coverage Across All 3 Study Arms (N = 100)",
+    subtitle = "Participants ordered left-to-right by descending final HBsAb within each arm",
+    x = "Participants (ordered by final HBsAb)",
+    y = NULL
+  ) +
+  theme.hbv +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 5.5),
+    axis.text.y = element_text(size = 9),
+    legend.position = "top"
+  )
+```
+
+---
+
+## 5. Coverage Summary by Study Arm
+
+```{r summary-table-and-plot, fig.width=10.5, fig.height=5.2}
+# Transpose summary.dt so modalities read vertically down the left side
+summary.long <- melt(
+  summary.dt,
+  id.vars = "study.arm.display",
+  variable.name = "metric",
+  value.name = "count"
+)
+summary.wide <- dcast(summary.long, metric ~ study.arm.display, value.var = "count")
+
+# Add a Total column across all study arms
+arm.cols <- setdiff(names(summary.wide), "metric")
+summary.wide[, Total := rowSums(.SD), .SDcols = arm.cols]
+
+kable(summary.wide, caption = "Modality Counts by Study Arm")
+
+# Plot the key modalities side by side by arm
+plot.metrics <- c(
+  "n.elisa"               = "ELISA HBsAb",
+  "n.avidity"             = "Chaotropic Avidity",
+  "n.olink.v1w0"          = "Olink v1w0",
+  "n.hla.typed"           = "HLA-DRB1 Typed",
+  "n.pheno"               = "Ex Vivo Pheno",
+  "n.tet.matched"         = "Tetramer (=HLA)",
+  "n.bcell.omiq"          = "B-cell OMIQ",
+  "n.aim.wk1.2025"        = "AIM 2025 wk1",
+  "n.aim.timecourse.2026" = "AIM 2026 Timecourse",
+  "n.scrna.pbmc.any"      = "PBMC scRNA-seq",
+  "n.scrna.ln.biopsy"     = "LN Biopsy scRNA-seq"
+)
+
+bar.dt <- summary.long[metric %in% names(plot.metrics)]
+bar.dt[, metric.label := factor(
+  plot.metrics[as.character(metric)],
+  levels = rev(unname(plot.metrics))
+)]
+
+ggplot(bar.dt, aes(x = metric.label, y = count, fill = study.arm.display)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.72) +
+  geom_text(
+    aes(label = count),
+    position = position_dodge(width = 0.8),
+    hjust = -0.25, size = 3.0
+  ) +
+  coord_flip(ylim = c(0, max(bar.dt$count) * 1.15)) +
+  scale_fill_manual(values = arm.colors, name = "Study Arm") +
+  labs(
+    title = "Participant Counts per Modality by Study Arm",
+    x = NULL, y = "Number of Participants"
+  ) +
+  theme.hbv +
+  theme(legend.position = "top")
+```
+
+---
+
+## 6. Key Multi-Modal Overlaps & HLA Tetramer Carriers
+
+```{r overlaps-and-hla}
+naive.dt <- matrix.dt[study.arm == "HBVnaive-Alum"]
+
+# Compact table of high-value multi-modal subsets for downstream integration
+overlap.dt <- data.table(
+  Subset = c(
+    "HBVnaive-Alum: Olink + Any AIM Flow",
+    "HBVnaive-Alum: Olink + AIM 2026 Timecourse",
+    "HBVnaive-Alum: Olink + Any AIM + Ex Vivo Pheno",
+    "HBVnaive-Alum: Olink + Any AIM + PBMC scRNA-seq",
+    "All Arms: HLA-Matched Tetramer + Any AIM Flow"
+  ),
+  N = c(
+    nrow(naive.dt[olink.has.v1w0 == TRUE & any.aim.flow == TRUE]),
+    nrow(naive.dt[olink.has.v1w0 == TRUE & aim.timecourse.has.data == TRUE]),
+    nrow(naive.dt[olink.has.v1w0 == TRUE & any.aim.flow == TRUE & pheno.has.data == TRUE]),
+    nrow(naive.dt[olink.has.v1w0 == TRUE & any.aim.flow == TRUE & any.pbmc.scrna == TRUE]),
+    nrow(matrix.dt[tet.hla.matched == TRUE & any.aim.flow == TRUE])
+  )
+)
+kable(overlap.dt, caption = "High-Value Multi-Modal Overlaps")
+
+# Inspect all DRB1*07:01 or DRB1*01:01 carriers (flags un-stained carriers!)
+carriers.dt <- matrix.dt[drb1.0701 == TRUE | drb1.0101 == TRUE, .(
+  participant.id, study.arm, hbsab.response.cat,
+  drb1.0701, drb1.0101,
+  tet.hla.matched, tet.hla.mismatched, any.aim.flow, olink.has.v1w0
+)]
+setorder(carriers.dt, tet.hla.matched, study.arm, participant.id)
+kable(carriers.dt, caption = "HLA DRB1*07:01 / *01:01 Carriers — Tetramer Coverage Check")
+```
+
+---
+
+## 7. Data-Hygiene Audit Flags
+
+```{r plot-and-table-flags, fig.width=8.5, fig.height=3.6}
+if (nrow(flags.dt) > 0L) {
+  # Summarize count per flag category
+  flag.counts <- flags.dt[, .N, by = category]
+  setorder(flag.counts, N)
+  flag.counts[, category := factor(category, levels = category)]
+
+  p.flags <- ggplot(flag.counts, aes(x = category, y = N)) +
+    geom_col(fill = "#D95F02", width = 0.65) +
+    geom_text(aes(label = N), hjust = -0.3, fontface = "bold", size = 3.8) +
+    coord_flip(ylim = c(0, max(flag.counts$N) * 1.18)) +
+    labs(
+      title = "Data-Hygiene Audit Flags by Category",
+      subtitle = paste("Total flags:", nrow(flags.dt)),
+      x = NULL, y = "Count"
+    ) +
+    theme.hbv
+  print(p.flags)
+
+  kable(flags.dt, caption = "Full Audit Flags Log")
+} else {
+  cat("No data-hygiene flags raised.\n")
+}
+```
+
+---
+
+## 8. Export Outputs (Preserving Downstream Schema)
+
+```{r export-csvs}
+out.dir <- file.path(params$hub.dir, "outs")
+dir.create(out.dir, showWarnings = FALSE, recursive = TRUE)
+
+# Map internal period-separated column names back to underscore schema for
+# compatibility with downstream scripts (e.g., 05_pbmc_scrnaseq/05a_ingest_demux_qc.qmd).
+matrix.export <- copy(matrix.dt)
+name.map <- c(
+  "participant.id"            = "participant_id",
+  "study.arm"                 = "study_arm",
+  "status.enrollment"         = "status_enrollment",
+  "age.group.50"              = "age_group_50",
+  "ln.biopsy.flag"            = "ln_biopsy_flag",
+  "elisa.n.visits"            = "elisa_n_visits",
+  "elisa.v1w0"                = "elisa_v1w0",
+  "elisa.final.visit"         = "elisa_final_visit",
+  "elisa.final"               = "elisa_final",
+  "in.master.metadata"        = "in_master_metadata",
+  "hbsab.response.cat"        = "hbsab_response_cat",
+  "avidity.has.data"          = "avidity_has_data",
+  "avidity.n.visits"          = "avidity_n_visits",
+  "olink.has.v1w0"            = "olink_has_v1w0",
+  "olink.n.assays"            = "olink_n_assays",
+  "olink.n.non.na"            = "olink_n_non_na",
+  "hla.typed"                 = "hla_typed",
+  "drb1.0101"                 = "drb1_0101",
+  "drb1.0102"                 = "drb1_0102",
+  "drb1.0701"                 = "drb1_0701",
+  "hla.drb1.alleles"          = "hla_drb1_alleles",
+  "pheno.has.data"            = "pheno_has_data",
+  "pheno.n.visits"            = "pheno_n_visits",
+  "pheno.visits"              = "pheno_visits",
+  "tet.status.table"          = "tet_status_table",
+  "tet.hla.matched"           = "tet_hla_matched",
+  "tet.hla.mismatched"        = "tet_hla_mismatched",
+  "tet.hla.unknown"           = "tet_hla_unknown",
+  "bcell.omiq.has.data"       = "bcell_omiq_has_data",
+  "bcell.omiq.n.visits"       = "bcell_omiq_n_visits",
+  "aim.timecourse.has.data"   = "aim_timecourse_has_data",
+  "aim.timecourse.n.visits"   = "aim_timecourse_n_visits",
+  "aim.timecourse.visits"     = "aim_timecourse_visits",
+  "aim.timecourse.racks"      = "aim_timecourse_racks",
+  "aim.wk1.has.data"          = "aim_wk1_has_data",
+  "aim.wk1.n.stim"            = "aim_wk1_n_stim",
+  "aim.wk1.n.unstim"          = "aim_wk1_n_unstim",
+  "aim.wk1.has.paired.unstim" = "aim_wk1_has_paired_unstim",
+  "aim.wk1.files.visits"      = "aim_wk1_files_visits",
+  "scrna.pbmc.tnfpilot"       = "scRNA_PBMC_TNFpilot",
+  "scrna.pbmc.hbv1.t"         = "scRNA_PBMC_HBV1_T",
+  "scrna.pbmc.hbv2.t"         = "scRNA_PBMC_HBV2_T",
+  "scrna.ln.biopsy"           = "scRNA_LN_biopsy",
+  "any.pbmc.scrna"            = "any_pbmc_scrna",
+  "any.aim.flow"              = "any_aim_flow",
+  "n.core.modalities"         = "n_core_modalities"
+)
+old.found <- intersect(names(name.map), names(matrix.export))
+setnames(matrix.export, old = old.found, new = unname(name.map[old.found]))
+
+summary.export <- copy(summary.dt)
+setnames(summary.export, old = names(summary.export), new = gsub("\\.", "_", names(summary.export)))
+
+flags.export <- copy(flags.dt)
+setnames(flags.export, old = "participant.id", new = "participant_id")
+
+fwrite(matrix.export,  file.path(out.dir, "master_participant_modality_matrix.csv"))
+fwrite(summary.export, file.path(out.dir, "cohort_modality_summary_by_arm.csv"))
+fwrite(flags.export,   file.path(out.dir, "cohort_audit_flags.csv"))
+
+cat("Exported 3 CSV files to:", out.dir, "\n")
+```
+
+## Session Info
+
+```{r session-info}
+sessionInfo()
 ```
