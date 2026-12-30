@@ -7,13 +7,13 @@ format:
     code-fold: false
     embed-resources: true
 params:
-  hub_dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
-  hto_positive_quantile: 0.99
-  min_nfeature_rna: 200
-  max_nfeature_rna: 8000
-  max_percent_mt: 15
-  save_checkpoint: true
-  checkpoint_relpath: "data/05a_pbmc_scrna_qc_clean.qs2"
+  hub.dir: "E:/HBV vaccine/R analysis/HBV_analysis_complete"
+  hto.positive.quantile: 0.99
+  min.nfeature.rna: 200
+  max.nfeature.rna: 8000
+  max.percent.mt: 15
+  save.checkpoint: true
+  checkpoint.relpath: "data/05a_pbmc_scrna_qc_clean.qs2"
 execute:
   warning: false
   message: false
@@ -27,10 +27,12 @@ Clean, transparent Phase 1 rebuild of all **5 peripheral blood T-cell / AIM 10x 
 Key methodological safeguards relative to the legacy pipeline (`ES_HepB/20260528_hbv_pipeline.R`):
 
 - **Exact sequence-ordered HTO matching** from `HTO_taglist.csv` (avoids `hbv_sample_set.csv`'s repeated `C0258` typo on Hashtag 9 and never uses substring `grep("Hashtag-1")` that collides with Hashtags 10–12).
-- **Active-HTO demultiplexing**: retains all manifest HTOs in the `HTO` assay (`Hashtag-01`..`Hashtag-12`), runs `HTODemux` only on stained/active HTOs per lane (`max_umi >= 20` & `n_argmax >= 5`), and applies `+1L` pseudocount **only** if raw `HTODemux` hits `"Cells with zero counts exist as a cluster"`.
+- **Active-HTO demultiplexing**: retains all manifest HTOs in the `HTO` assay (`Hashtag-01`..`Hashtag-12`), runs `HTODemux` only on stained/active HTOs per lane (`max.umi >= 20` & `n.argmax.cells >= 5`), and applies `+1L` pseudocount **only** if raw `HTODemux` hits `"Cells with zero counts exist as a cluster"`.
 - **Explicit tissue tagging** (`"PBMC"` vs `"LN"`), preserving LN multiplexing annotations if any LN tag is stained.
 - **Full HTO × Souporcell concordance audit** before filtering; requires `HTODemux` singlet, Souporcell singlet, donor-cluster concordance, `scDblFinder` singlet, RNA QC thresholds, and non-`CD3E+/CD19+` co-expression.
 - **Canonical clinical metadata** preserving all three study arms (`HBVnaive-Alum`, `HBVimmune-Alum`, `HBVnaive-CpG`) from `outs/elisa_mergeMeta_with_offsetVisitDates.rds` and `outs/master_participant_modality_matrix.csv`.
+
+> **Boundary schema note:** All working R objects, `data.table`s, and helper functions in this notebook use **period-separated names** (`hto.taglist.dt`, `concord.dt`, `participant.id`, etc.). Right before `Seurat::AddMetaData()`, we map working columns to the preserved `05a` → `05b` Seurat `@meta.data` schema keys (and preserve external package names such as `orig.ident`, `nFeature_RNA`, `nCount_RNA`, `percent.mt`, `scDblFinder.class`, `CTaa`) so downstream notebooks and saved `.qs2` checkpoints remain 100% compatible.
 
 ## 1. Environment & Package Audit
 
@@ -44,244 +46,362 @@ suppressPackageStartupMessages({
   library(SingleCellExperiment)
   library(BiocParallel)
   library(Matrix)
-  library(tidyverse)
-  library(patchwork)
-  library(knitr)
+  library(data.table)   # Primary tabular format ([i, j, by], merge, dcast, melt)
+  library(stringr)      # Consistent regex helpers
+  library(ggplot2)      # Diagnostic plots
+  library(scales)       # Axis formatting
+  library(patchwork)    # Multi-panel layout
+  library(knitr)        # Formatted HTML tables
 })
 
-source(file.path(params$hub_dir, "05_pbmc_scrnaseq/05a_helpers.R"))
+# Consistent clean theme matching 00_cohort_audit.qmd
+theme.hbv <- theme_bw(base_size = 10) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey94", color = "grey70"),
+    strip.text       = element_text(face = "bold", color = "black"),
+    plot.title       = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle    = element_text(hjust = 0.5, color = "grey30")
+  )
 
-req_pkgs <- c(
+arm.colors <- c(
+  "HBVnaive-Alum"  = "#3B6FB6",
+  "HBVimmune-Alum" = "#D95F02",
+  "HBVnaive-CpG"   = "#1B9E77"
+)
+
+source(file.path(params$hub.dir, "05_pbmc_scrnaseq/05a_helpers.R"))
+
+req.pkgs <- c(
   "Seurat", "SeuratObject", "qs2", "scRepertoire", "scDblFinder",
-  "SingleCellExperiment", "BiocParallel", "Matrix", "tidyverse", "patchwork"
+  "SingleCellExperiment", "BiocParallel", "Matrix", "data.table", "patchwork"
 )
-pkg_tbl <- tibble(
-  package = req_pkgs,
-  version = vapply(req_pkgs, function(p) as.character(packageVersion(p)), character(1))
+pkg.dt <- data.table(
+  package = req.pkgs,
+  version = vapply(req.pkgs, function(p) as.character(packageVersion(p)), character(1))
 )
-kable(pkg_tbl, caption = paste0("R ", R.version.string, " — Installed Key Package Versions"))
+kable(pkg.dt, caption = paste0("R ", R.version.string, " — Installed Key Package Versions"))
 ```
 
 ## 2. Manifest & Raw Feature / Barcode Audit Across All 5 Lanes
 
-```{r input-audit}
-raw_mat_dir <- file.path(params$hub_dir, "data/scrna_raw/geo_matrices_vdj")
-raw_snp_dir <- file.path(params$hub_dir, "data/scrna_raw/souporcell")
-raw_man_dir <- file.path(params$hub_dir, "data/scrna_raw/manifests")
+```{r input-audit, fig.width=11, fig.height=4.2}
+raw.mat.dir <- file.path(params$hub.dir, "data/scrna_raw/geo_matrices_vdj")
+raw.snp.dir <- file.path(params$hub.dir, "data/scrna_raw/souporcell")
+raw.man.dir <- file.path(params$hub.dir, "data/scrna_raw/manifests")
 
-hto_taglist <- read_csv(file.path(raw_man_dir, "HTO_taglist.csv"), show_col_types = FALSE)
-elisa_df    <- readRDS(file.path(params$hub_dir, "outs/elisa_mergeMeta_with_offsetVisitDates.rds"))
-modality_df <- read_csv(file.path(params$hub_dir, "outs/master_participant_modality_matrix.csv"), show_col_types = FALSE)
+hto.taglist.dt <- fread(file.path(raw.man.dir, "HTO_taglist.csv"))
+elisa.dt       <- as.data.table(readRDS(file.path(params$hub.dir, "outs/elisa_mergeMeta_with_offsetVisitDates.rds")))
+modality.dt    <- fread(file.path(params$hub.dir, "outs/master_participant_modality_matrix.csv"))
 
-clin_lookup <- build_participant_clinical_lookup(elisa_df, modality_df)
+clin.lookup <- build.participant.clinical.lookup(elisa.dt, modality.dt)
 
-lane_specs <- tibble(
-  lane      = c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"),
-  matrix_pfx = c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"),
-  soup_file = c(
+# Lane specification table defining exact raw matrix, Souporcell, and VDJ filenames
+lane.specs.dt <- data.table(
+  lane       = c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"),
+  matrix.pfx = c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"),
+  soup.file  = c(
     "FACS_clusters.tsv",
     "MACS_clusters.tsv",
     "HBV1_GEMX_T_re_clusters.tsv",
     "HBV1_HT_T_re_clusters.tsv",
     "HBV2_T_re_clusters.tsv"
   ),
-  vdj_file = paste0(c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"), "_vdj_t_filtered_contig_annotations.csv")
+  vdj.file   = paste0(c("FACS", "MACS", "HBV1_GEMX_T", "HBV1_HT_T", "HBV2_T"), "_vdj_t_filtered_contig_annotations.csv")
 )
 
-lane_manifests <- list()
-audit_rows <- list()
+lane.manifests <- list()
+audit.rows     <- list()
 
-for (i in seq_len(nrow(lane_specs))) {
-  ln   <- lane_specs$lane[i]
-  pfx  <- lane_specs$matrix_pfx[i]
-  soup <- read_tsv(file.path(raw_snp_dir, lane_specs$soup_file[i]), show_col_types = FALSE)
-  vdj  <- read_csv(file.path(raw_mat_dir, lane_specs$vdj_file[i]), show_col_types = FALSE)
+for (i in seq_len(nrow(lane.specs.dt))) {
+  ln   <- lane.specs.dt$lane[i]
+  pfx  <- lane.specs.dt$matrix.pfx[i]
+  soup.dt <- fread(file.path(raw.snp.dir, lane.specs.dt$soup.file[i]))
+  vdj.dt  <- fread(file.path(raw.mat.dir, lane.specs.dt$vdj.file[i]))
 
-  con_f <- gzfile(file.path(raw_mat_dir, paste0(pfx, "_features.tsv.gz")), "rt")
-  feat  <- read.delim(con_f, header = FALSE, stringsAsFactors = FALSE)
-  close(con_f)
+  # Read 10x features.tsv.gz via gzfile + read.delim so row indices match ReadMtx() 1-to-1
+  con.f <- gzfile(file.path(raw.mat.dir, paste0(pfx, "_features.tsv.gz")), "rt")
+  feat.dt <- as.data.table(read.delim(con.f, header = FALSE, stringsAsFactors = FALSE))
+  close(con.f)
 
-  con_b <- gzfile(file.path(raw_mat_dir, paste0(pfx, "_barcodes.tsv.gz")), "rt")
-  bcs   <- readLines(con_b)
-  close(con_b)
+  con.b <- gzfile(file.path(raw.mat.dir, paste0(pfx, "_barcodes.tsv.gz")), "rt")
+  bcs   <- readLines(con.b)
+  close(con.b)
 
-  ab_ids <- feat$V2[feat$V3 == "Antibody Capture"]
-  lm <- build_lane_hto_manifest(hto_taglist, ln, ab_ids)
-  lane_manifests[[ln]] <- lm
+  ab.ids <- feat.dt[V3 == "Antibody Capture", V2]
+  lm <- build.lane.hto.manifest(hto.taglist.dt, ln, ab.ids)
+  lane.manifests[[ln]] <- lm
 
-  vdj_bcs <- unique(vdj$barcode)
-  audit_rows[[ln]] <- tibble(
+  vdj.bcs <- unique(as.character(vdj.dt$barcode))
+  audit.rows[[ln]] <- data.table(
     lane                = ln,
-    n_gex_features      = sum(feat$V3 == "Gene Expression"),
-    n_ab_features       = length(ab_ids),
-    n_hto_features      = length(lm$hto_features),
-    n_adt_features      = length(lm$adt_features),
-    n_barcodes          = length(bcs),
-    n_soup_barcodes     = nrow(soup),
-    barcode_overlap_pct = round(100 * mean(bcs %in% soup$barcode), 2),
-    n_vdj_contigs       = nrow(vdj),
-    n_vdj_cells         = sum(vdj_bcs %in% bcs),
-    vdj_coverage_pct    = round(100 * mean(bcs %in% vdj_bcs), 2)
+    n.gex.features      = feat.dt[V3 == "Gene Expression", .N],
+    n.ab.features       = length(ab.ids),
+    n.hto.features      = length(lm$hto.features),
+    n.adt.features      = length(lm$adt.features),
+    n.barcodes          = length(bcs),
+    n.soup.barcodes     = nrow(soup.dt),
+    barcode.overlap.pct = round(100 * mean(bcs %in% soup.dt$barcode), 2),
+    n.vdj.contigs       = nrow(vdj.dt),
+    n.vdj.cells         = sum(vdj.bcs %in% bcs),
+    vdj.coverage.pct    = round(100 * mean(bcs %in% vdj.bcs), 2)
   )
 }
 
-lane_input_audit <- bind_rows(audit_rows)
-kable(lane_input_audit, caption = "Table 1. Raw Post-CellRanger, Souporcell, and VDJ Input Audit (5 Lanes)")
+lane.input.dt <- rbindlist(audit.rows)
+kable(lane.input.dt, caption = "Table 1. Raw Post-CellRanger, Souporcell, and VDJ Input Audit (5 Lanes)")
 
-manifest_all <- bind_rows(lapply(lane_manifests, `[[`, "manifest"))
+manifest.all.dt <- rbindlist(lapply(lane.manifests, `[[`, "manifest.dt"))
 kable(
-  manifest_all %>% select(lane, hashtag_id, hto_sequence, expected_feature_id, manifest_sample, participant_id, tissue),
+  manifest.all.dt[, .(lane, hashtag.id, hto.sequence, expected.feature.id, manifest.sample, participant.id, tissue)],
   caption = "Table 2. Exact HTO Sequence-to-Feature-to-Participant Mapping (from HTO_taglist.csv)"
 )
+
+# Visual sanity check: raw droplet count vs VDJ-paired droplets & Souporcell overlap %
+audit.long.dt <- melt(
+  lane.input.dt,
+  id.vars      = "lane",
+  measure.vars = c("n.barcodes", "n.vdj.cells"),
+  variable.name = "metric",
+  value.name    = "count"
+)
+audit.long.dt[, metric.label := fcase(
+  metric == "n.barcodes",  "Raw CellRanger Droplets",
+  metric == "n.vdj.cells", "Droplets w/ VDJ TCR Contig"
+)]
+
+p.inp.counts <- ggplot(audit.long.dt, aes(x = lane, y = count, fill = metric.label)) +
+  geom_col(position = "dodge", width = 0.72, color = "white") +
+  scale_fill_manual(values = c("Raw CellRanger Droplets" = "#3B6FB6", "Droplets w/ VDJ TCR Contig" = "#1B9E77"), name = NULL) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Raw Droplets vs VDJ TCR Coverage", x = NULL, y = "Droplets (n)") +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "top")
+
+p.inp.ov <- ggplot(lane.input.dt, aes(x = lane, y = barcode.overlap.pct)) +
+  geom_col(fill = "#2C7BB6", width = 0.65) +
+  geom_text(aes(label = sprintf("%.1f%%", barcode.overlap.pct)), vjust = -0.35, size = 3.2, fontface = "bold") +
+  geom_hline(yintercept = 99, linetype = "dashed", color = "firebrick3") +
+  coord_cartesian(ylim = c(0, 108)) +
+  labs(title = "Souporcell Barcode Overlap (%)", subtitle = "Dashed line = 99% gate", x = NULL, y = "% Match") +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+p.inp.counts | p.inp.ov
 ```
 
 ## 3. Seurat v5 Per-Lane Ingest, HTO Demultiplexing & Souporcell Cross-Validation
 
 ```{r ingest-and-demux}
-lane_objects   <- list()
-tag_audit_list <- list()
-purity_list    <- list()
-cont_list      <- list()
-waterfall_list <- list()
-dbl_cross_list <- list()
-qc_plot_list   <- list()
-heat_plot_list <- list()
+lane.objects    <- list()
+tag.audit.list  <- list()
+purity.list     <- list()
+cont.list       <- list()
+waterfall.list  <- list()
+dbl.cross.list  <- list()
+qc.plot.list    <- list()
+qc.scat.list    <- list()
+heat.plot.list  <- list()
 
-for (i in seq_len(nrow(lane_specs))) {
-  ln   <- lane_specs$lane[i]
-  pfx  <- lane_specs$matrix_pfx[i]
-  lm   <- lane_manifests[[ln]]
+for (i in seq_len(nrow(lane.specs.dt))) {
+  ln  <- lane.specs.dt$lane[i]
+  pfx <- lane.specs.dt$matrix.pfx[i]
+  lm  <- lane.manifests[[ln]]
 
-  # Read CellRanger matrix (GEX + Antibody Capture)
-  con_f <- gzfile(file.path(raw_mat_dir, paste0(pfx, "_features.tsv.gz")), "rt")
-  feat  <- read.delim(con_f, header = FALSE, stringsAsFactors = FALSE)
-  close(con_f)
+  # Read CellRanger features & sparse matrix (GEX + Antibody Capture)
+  con.f <- gzfile(file.path(raw.mat.dir, paste0(pfx, "_features.tsv.gz")), "rt")
+  feat.dt <- as.data.table(read.delim(con.f, header = FALSE, stringsAsFactors = FALSE))
+  close(con.f)
 
-  full_mat <- ReadMtx(
-    mtx            = file.path(raw_mat_dir, paste0(pfx, "_matrix.mtx.gz")),
-    cells          = file.path(raw_mat_dir, paste0(pfx, "_barcodes.tsv.gz")),
-    features       = file.path(raw_mat_dir, paste0(pfx, "_features.tsv.gz")),
+  full.mat <- Seurat::ReadMtx(
+    mtx            = file.path(raw.mat.dir, paste0(pfx, "_matrix.mtx.gz")),
+    cells          = file.path(raw.mat.dir, paste0(pfx, "_barcodes.tsv.gz")),
+    features       = file.path(raw.mat.dir, paste0(pfx, "_features.tsv.gz")),
     feature.column = 2
   )
 
-  gex_idx <- which(feat$V3 == "Gene Expression")
-  ab_idx  <- which(feat$V3 == "Antibody Capture")
-  raw_bcs <- colnames(full_mat)
-  cell_bcs <- paste0(ln, "_", raw_bcs)
+  gex.idx  <- which(feat.dt$V3 == "Gene Expression")
+  ab.idx   <- which(feat.dt$V3 == "Antibody Capture")
+  raw.bcs  <- colnames(full.mat)
+  cell.bcs <- paste0(ln, "_", raw.bcs)
 
-  gex_mat <- full_mat[gex_idx, , drop = FALSE]
-  rownames(gex_mat) <- make.unique(feat$V2[gex_idx])
-  ab_mat  <- full_mat[ab_idx, , drop = FALSE]
+  gex.mat <- full.mat[gex.idx, , drop = FALSE]
+  rownames(gex.mat) <- make.unique(feat.dt$V2[gex.idx])
+
+  ab.mat <- full.mat[ab.idx, , drop = FALSE]
   # Restore exact raw Antibody Capture names (prevents ReadMtx make.unique() from
   # renaming ADT markers like CXCR5 -> CXCR5.1 due to matching GEX gene symbols)
-  stopifnot(!anyDuplicated(feat$V2[ab_idx]))
-  rownames(ab_mat) <- feat$V2[ab_idx]
+  stopifnot(!anyDuplicated(feat.dt$V2[ab.idx]))
+  rownames(ab.mat) <- feat.dt$V2[ab.idx]
 
-  adt_mat <- ab_mat[lm$adt_features, , drop = FALSE]
-  rownames(adt_mat) <- harmonize_adt_names(rownames(adt_mat))
-  hto_raw_mat <- ab_mat[lm$hto_features, , drop = FALSE]
+  adt.mat <- ab.mat[lm$adt.features, , drop = FALSE]
+  rownames(adt.mat) <- harmonize.adt.names(rownames(adt.mat))
+  hto.raw.mat <- ab.mat[lm$hto.features, , drop = FALSE]
 
   # Run exact sequence-standardized active-HTO HTODemux
-  demux_res <- demux_lane_hto(
-    hto_counts              = hto_raw_mat,
-    manifest_df             = lm$manifest,
-    positive_quantile       = params$hto_positive_quantile,
-    min_active_max_umi      = 20L,
-    min_active_argmax_cells = 5L,
+  demux.res <- demux.lane.hto(
+    hto.counts              = hto.raw.mat,
+    manifest.dt             = lm$manifest.dt,
+    positive.quantile       = params$hto.positive.quantile,
+    min.active.max.umi      = 20L,
+    min.active.argmax.cells = 5L,
     seed                    = 42L
   )
-  tag_audit_list[[ln]] <- demux_res$tag_audit
+  tag.audit.list[[ln]] <- demux.res$tag.audit.dt
 
   # Prefix cell barcodes consistently across all assays and metadata
-  colnames(gex_mat) <- cell_bcs
-  colnames(adt_mat) <- cell_bcs
-  std_hto_mat <- demux_res$standardized_hto_counts
-  colnames(std_hto_mat) <- cell_bcs
+  colnames(gex.mat) <- cell.bcs
+  colnames(adt.mat) <- cell.bcs
+  std.hto.mat <- demux.res$standardized.hto.counts
+  colnames(std.hto.mat) <- cell.bcs
 
   # Create Seurat v5 object with separate RNA, ADT, and HTO assays
-  obj <- CreateSeuratObject(counts = gex_mat, project = ln, min.cells = 0, min.features = 0)
+  obj <- CreateSeuratObject(counts = gex.mat, project = ln, min.cells = 0, min.features = 0)
   obj$orig.ident <- ln
-  obj[["ADT"]] <- CreateAssayObject(counts = adt_mat)
-  obj[["HTO"]] <- CreateAssayObject(counts = std_hto_mat)
+  obj[["ADT"]] <- CreateAssayObject(counts = adt.mat)
+  obj[["HTO"]] <- CreateAssayObject(counts = std.hto.mat)
 
-  # Mitochondrial % and T/B marker raw counts
+  # Mitochondrial % and T/B co-expression raw counts
   obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
-  cd3e_vec <- if ("CD3E" %in% rownames(gex_mat)) as.numeric(gex_mat["CD3E", ]) else rep(0, ncol(gex_mat))
-  cd19_vec <- if ("CD19" %in% rownames(gex_mat)) as.numeric(gex_mat["CD19", ]) else rep(0, ncol(gex_mat))
+  cd3e.vec <- if ("CD3E" %in% rownames(gex.mat)) as.numeric(gex.mat["CD3E", ]) else rep(0, ncol(gex.mat))
+  cd19.vec <- if ("CD19" %in% rownames(gex.mat)) as.numeric(gex.mat["CD19", ]) else rep(0, ncol(gex.mat))
 
   # Align Souporcell calls by exact barcode match
-  soup_df  <- read_tsv(file.path(raw_snp_dir, lane_specs$soup_file[i]), show_col_types = FALSE)
-  soup_aln <- align_souporcell_barcodes(raw_bcs, soup_df, lane = ln)
+  soup.dt  <- fread(file.path(raw.snp.dir, lane.specs.dt$soup.file[i]))
+  soup.aln <- align.souporcell.barcodes(raw.bcs, soup.dt, lane = ln)
 
-  # Merge HTO + Souporcell metadata
-  meta_tbl <- demux_res$cell_calls %>%
-    mutate(cell_barcode = cell_bcs) %>%
-    left_join(soup_aln %>% select(cell_barcode, raw_barcode, soup_status, soup_assignment_raw, soup_cluster), by = "cell_barcode")
+  # Merge HTO + Souporcell calls while preserving exact cell.bcs order
+  meta.dt <- copy(demux.res$cell.calls.dt)
+  meta.dt[, cell.barcode := cell.bcs]
+  meta.dt <- merge(
+    meta.dt,
+    soup.aln[, .(cell.barcode, raw.barcode, soup.status, soup.assignment.raw, soup.cluster)],
+    by    = "cell.barcode",
+    all.x = TRUE,
+    sort  = FALSE
+  )
+  meta.dt <- meta.dt[match(cell.bcs, cell.barcode)]
+  stopifnot(identical(meta.dt$cell.barcode, cell.bcs))
 
   # HTO x Souporcell concordance check
-  conc_res <- compute_hto_souporcell_concordance(meta_tbl, lane = ln, min_purity_pct = 90)
-  cont_list[[ln]]   <- conc_res$contingency_tbl
-  purity_list[[ln]] <- conc_res$purity_tbl
-  meta_tbl$hto_soup_concordant <- conc_res$hto_soup_concordant
+  conc.res <- compute.hto.souporcell.concordance(meta.dt, lane = ln, min.purity.pct = 90)
+  cont.list[[ln]]   <- conc.res$contingency.dt
+  purity.list[[ln]] <- conc.res$purity.dt
+  meta.dt[, hto.soup.concordant := conc.res$hto.soup.concordant]
 
   # Attach TCR clonotypes (scRepertoire)
-  vdj_df  <- read_csv(file.path(raw_mat_dir, lane_specs$vdj_file[i]), show_col_types = FALSE)
-  tcr_aln <- parse_tcr_clonotypes(vdj_df, lane = ln, target_cell_barcodes = cell_bcs)
-  meta_tbl <- meta_tbl %>% left_join(tcr_aln, by = "cell_barcode")
+  vdj.dt  <- fread(file.path(raw.mat.dir, lane.specs.dt$vdj.file[i]))
+  tcr.aln <- parse.tcr.clonotypes(vdj.dt, lane = ln, target.cell.barcodes = cell.bcs)
+  meta.dt <- merge(meta.dt, tcr.aln, by = "cell.barcode", all.x = TRUE, sort = FALSE)
 
   # Join canonical clinical & serology metadata (preserving all 3 study arms)
-  meta_tbl <- meta_tbl %>%
-    left_join(clin_lookup$participants, by = "participant_id") %>%
-    mutate(sample_visit = resolve_sample_visit(tissue, explicit_visit, Study.arm)) %>%
-    left_join(
-      clin_lookup$visit_elisa,
-      by = c("participant_id" = "participant_id", "sample_visit" = "visit_clean")
-    ) %>%
-    mutate(
-      cd3e_counts       = cd3e_vec,
-      cd19_counts       = cd19_vec,
-      is_t_b_coexpressor = (cd3e_counts > 0 & cd19_counts > 0)
-    )
+  meta.dt <- merge(meta.dt, clin.lookup$participants.dt, by = "participant.id", all.x = TRUE, sort = FALSE)
+  meta.dt[, sample.visit := resolve.sample.visit(tissue, explicit.visit, study.arm)]
+  meta.dt <- merge(
+    meta.dt,
+    clin.lookup$visit.elisa.dt,
+    by.x  = c("participant.id", "sample.visit"),
+    by.y  = c("participant.id", "visit.clean"),
+    all.x = TRUE,
+    sort  = FALSE
+  )
+  # Restore exact cell.bcs row order after joins before attaching cd3e/cd19 vectors
+  meta.dt <- meta.dt[match(cell.bcs, cell.barcode)]
+  stopifnot(identical(meta.dt$cell.barcode, cell.bcs))
+  meta.dt[, `:=`(
+    cd3e.counts        = cd3e.vec,
+    cd19.counts        = cd19.vec,
+    is.t.b.coexpressor = (cd3e.vec > 0 & cd19.vec > 0)
+  )]
 
-  # Attach metadata to Seurat object preserving exact cell order
-  meta_df <- as.data.frame(meta_tbl)
-  rownames(meta_df) <- meta_df$cell_barcode
-  stopifnot(identical(rownames(meta_df), colnames(obj)))
-  meta_df <- meta_df[colnames(obj), , drop = FALSE]
-  obj <- AddMetaData(obj, metadata = meta_df)
+  # Map working period-separated columns to preserved 05a -> 05b Seurat metadata schema
+  meta.boundary.df <- data.frame(
+    cell_barcode           = meta.dt$cell.barcode,
+    hto_global             = meta.dt$hto.global,
+    hto_max_hashtag_id     = meta.dt$hto.max.hashtag.id,
+    hto_classification_raw = meta.dt$hto.classification.raw,
+    hto_margin             = meta.dt$hto.margin,
+    nCount_HTO_raw         = meta.dt$n.count.hto.raw,
+    argmax_manifest_sample = meta.dt$argmax.manifest.sample,
+    manifest_sample        = meta.dt$manifest.sample,
+    hto_raw_feature_id     = meta.dt$hto.raw.feature.id,
+    hto_sequence           = meta.dt$hto.sequence,
+    participant_id         = meta.dt$participant.id,
+    tissue                 = meta.dt$tissue,
+    ln_replicate           = meta.dt$ln.replicate,
+    explicit_visit         = meta.dt$explicit.visit,
+    raw_barcode            = meta.dt$raw.barcode,
+    soup_status            = meta.dt$soup.status,
+    soup_assignment_raw    = meta.dt$soup.assignment.raw,
+    soup_cluster           = meta.dt$soup.cluster,
+    hto_soup_concordant    = meta.dt$hto.soup.concordant,
+    CTgene                 = meta.dt$CTgene,
+    CTnt                   = meta.dt$CTnt,
+    CTaa                   = meta.dt$CTaa,
+    CTstrict               = meta.dt$CTstrict,
+    TRA_cdr3_aa            = meta.dt$tra.cdr3.aa,
+    TRB_cdr3_aa            = meta.dt$trb.cdr3.aa,
+    TRB_cdr3_aa_primary    = meta.dt$trb.cdr3.aa.primary,
+    has_tcr                = meta.dt$has.tcr,
+    Study.arm              = meta.dt$study.arm,
+    StatusAtEnrollment     = meta.dt$status.enrollment,
+    Age                    = meta.dt$age,
+    AgeSplit50             = meta.dt$age.split.50,
+    Sex                    = meta.dt$sex,
+    BMI                    = meta.dt$bmi,
+    elisa_v1w0             = meta.dt$elisa.v1w0,
+    elisa_final_visit      = meta.dt$elisa.final.visit,
+    elisa_final            = meta.dt$elisa.final,
+    hbsab_response_cat     = meta.dt$hbsab.response.cat,
+    hbsab_over100          = meta.dt$hbsab.over100,
+    hla_typed              = meta.dt$hla.typed,
+    drb1_0101              = meta.dt$drb1.0101,
+    drb1_0102              = meta.dt$drb1.0102,
+    drb1_0701              = meta.dt$drb1.0701,
+    hla_drb1_alleles       = meta.dt$hla.drb1.alleles,
+    sample_visit           = meta.dt$sample.visit,
+    elisa_at_sample_visit  = meta.dt$elisa.at.sample.visit,
+    cd3e_counts            = meta.dt$cd3e.counts,
+    cd19_counts            = meta.dt$cd19.counts,
+    is_t_b_coexpressor     = meta.dt$is.t.b.coexpressor,
+    row.names              = meta.dt$cell.barcode,
+    stringsAsFactors       = FALSE
+  )
+  stopifnot(identical(rownames(meta.boundary.df), colnames(obj)))
+  obj <- AddMetaData(obj, metadata = meta.boundary.df)
 
-  # Adaptive MAD flag (diagnostic only, not used as hard filter)
+  # Adaptive MAD flag (diagnostic only; not used as a hard filter)
   nf <- obj$nFeature_RNA
   pm <- obj$percent.mt
-  nf_med <- median(nf); nf_mad <- mad(nf)
-  pm_med <- median(pm); pm_mad <- mad(pm)
-  obj$mad_qc_flag <- (nf < nf_med - 3 * nf_mad) | (nf > nf_med + 3 * nf_mad) | (pm > pm_med + 3 * pm_mad)
+  nf.med <- median(nf); nf.mad <- mad(nf)
+  pm.med <- median(pm); pm.mad <- mad(pm)
+  obj$mad_qc_flag <- (nf < nf.med - 3 * nf.mad) | (nf > nf.med + 3 * nf.mad) | (pm > pm.med + 3 * pm.mad)
 
   # RNA QC pass flag
   obj$rna_qc_pass <- (
-    obj$nFeature_RNA >= params$min_nfeature_rna &
-      obj$nFeature_RNA <= params$max_nfeature_rna &
-      obj$percent.mt < params$max_percent_mt
+    obj$nFeature_RNA >= params$min.nfeature.rna &
+      obj$nFeature_RNA <= params$max.nfeature.rna &
+      obj$percent.mt < params$max.percent.mt
   )
 
   # Run scDblFinder on verified HTO + Souporcell concordant singlets
-  conc_cells <- colnames(obj)[obj$hto_soup_concordant]
+  conc.cells <- colnames(obj)[obj$hto_soup_concordant]
   obj$scDblFinder.class <- NA_character_
   obj$scDblFinder.score <- NA_real_
 
-  if (length(conc_cells) > 0L) {
-    sub_counts <- LayerData(obj[["RNA"]], layer = "counts")[, conc_cells, drop = FALSE]
-    sce <- SingleCellExperiment(assays = list(counts = sub_counts))
-    colData(sce)$hto_max_hashtag_id <- obj$hto_max_hashtag_id[match(conc_cells, colnames(obj))]
-    dbr_lane <- 0.004 * ncol(sce) / 1000
+  if (length(conc.cells) > 0L) {
+    sub.counts <- SeuratObject::LayerData(obj[["RNA"]], layer = "counts")[, conc.cells, drop = FALSE]
+    sce <- SingleCellExperiment(assays = list(counts = sub.counts))
+    colData(sce)$hto_max_hashtag_id <- obj$hto_max_hashtag_id[match(conc.cells, colnames(obj))]
+    dbr.lane <- 0.004 * ncol(sce) / 1000
     sce <- scDblFinder::scDblFinder(
       sce,
       samples = "hto_max_hashtag_id",
-      dbr     = dbr_lane,
+      dbr     = dbr.lane,
       BPPARAM = BiocParallel::SerialParam(RNGseed = 42)
     )
-    obj$scDblFinder.class[match(conc_cells, colnames(obj))] <- as.character(sce$scDblFinder.class)
-    obj$scDblFinder.score[match(conc_cells, colnames(obj))] <- as.numeric(sce$scDblFinder.score)
+    obj$scDblFinder.class[match(conc.cells, colnames(obj))] <- as.character(sce$scDblFinder.class)
+    obj$scDblFinder.score[match(conc.cells, colnames(obj))] <- as.numeric(sce$scDblFinder.score)
   }
 
   # Final clean QC filter flag
@@ -301,7 +421,7 @@ for (i in seq_len(nrow(lane_specs))) {
   s6 <- s5 & !is.na(obj$scDblFinder.class) & obj$scDblFinder.class == "singlet"
   s7 <- s6 & !obj$is_t_b_coexpressor
 
-  waterfall_list[[ln]] <- tibble(
+  wf.dt <- data.table(
     lane = ln,
     step = c(
       "1. Raw CellRanger droplets",
@@ -312,224 +432,297 @@ for (i in seq_len(nrow(lane_specs))) {
       "6. scDblFinder singlet",
       "7. Non-CD3E+/CD19+ (Final clean)"
     ),
-    n_cells = c(sum(s1), sum(s2), sum(s3), sum(s4), sum(s5), sum(s6), sum(s7))
-  ) %>%
-    mutate(pct_of_raw = round(100 * n_cells / n_cells[1], 1))
+    n.cells = c(sum(s1), sum(s2), sum(s3), sum(s4), sum(s5), sum(s6), sum(s7))
+  )
+  wf.dt[, pct.of.raw := round(100 * n.cells / n.cells[1L], 1)]
+  waterfall.list[[ln]] <- wf.dt
 
   # Doublet cross-method summary
-  dbl_cross_list[[ln]] <- obj@meta.data %>%
-    mutate(
-      scDblFinder_label = coalesce(scDblFinder.class, "not_run"),
-      tb_label = ifelse(is_t_b_coexpressor, "CD3E+CD19+", "clean")
-    ) %>%
-    count(hto_global, soup_status, scDblFinder_label, tb_label, name = "n_cells") %>%
-    mutate(lane = ln, .before = 1)
+  dbl.dt <- as.data.table(obj@meta.data)
+  dbl.dt[, `:=`(
+    scdbl.label = fcoalesce(scDblFinder.class, "not_run"),
+    tb.label    = ifelse(is_t_b_coexpressor, "CD3E+CD19+", "clean")
+  )]
+  dbl.sum.dt <- dbl.dt[, .(n.cells = .N), by = .(hto_global, soup_status, scdbl.label, tb.label)]
+  dbl.sum.dt[, lane := ln]
+  dbl.cross.list[[ln]] <- dbl.sum.dt
 
-  # Row-normalized HTO x Souporcell heatmap (HTO singlets vs Souporcell singlet clusters)
-  hm_df <- obj@meta.data %>%
-    filter(hto_global == "Singlet") %>%
-    mutate(hto_label = paste0(hto_max_hashtag_id, " (", manifest_sample, ")")) %>%
-    count(hto_label, soup_cluster, name = "n") %>%
-    group_by(hto_label) %>%
-    mutate(row_pct = 100 * n / sum(n)) %>%
-    ungroup()
+  # Row-normalized HTO x Souporcell heatmap (HTO singlets only)
+  hm.dt <- as.data.table(obj@meta.data)[hto_global == "Singlet"]
+  hm.dt[, hto.label := paste0(hto_max_hashtag_id, " (", manifest_sample, ")")]
+  hm.dt <- hm.dt[, .(n = .N), by = .(hto.label, soup_cluster)]
+  hm.dt[, row.pct := 100 * n / sum(n), by = hto.label]
 
-  heat_plot_list[[ln]] <- ggplot(hm_df, aes(x = soup_cluster, y = hto_label, fill = row_pct)) +
+  heat.plot.list[[ln]] <- ggplot(hm.dt, aes(x = soup_cluster, y = hto.label, fill = row.pct)) +
     geom_tile(color = "white", linewidth = 0.2) +
     geom_text(aes(label = ifelse(n > 0, n, "")), size = 2.6) +
     scale_fill_gradient(low = "#f7fbff", high = "#08519c", limits = c(0, 100)) +
     labs(title = ln, x = "Souporcell SNP Cluster", y = NULL, fill = "% of HTO") +
-    theme_minimal(base_size = 9) +
+    theme.hbv +
     theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "right")
 
-  # Per-lane QC violin/jitter plot stratified by HTODemux call
-  qc_df <- obj@meta.data %>%
-    select(hto_global, nFeature_RNA, nCount_RNA, percent.mt) %>%
-    mutate(hto_global = factor(hto_global, levels = c("Singlet", "Doublet", "Negative")))
+  # Per-lane QC violin plot stratified by HTODemux status
+  qc.dt <- as.data.table(obj@meta.data)[, .(hto_global, nFeature_RNA, nCount_RNA, percent.mt, final_qc_pass)]
+  qc.dt[, hto.fac := factor(hto_global, levels = c("Singlet", "Doublet", "Negative"))]
 
-  p_nf <- ggplot(qc_df, aes(x = hto_global, y = nFeature_RNA, fill = hto_global)) +
+  p.nf <- ggplot(qc.dt, aes(x = hto.fac, y = nFeature_RNA, fill = hto.fac)) +
     geom_violin(scale = "width", alpha = 0.75, trim = TRUE) +
-    geom_hline(yintercept = c(params$min_nfeature_rna, params$max_nfeature_rna), linetype = "dashed", color = "firebrick") +
+    geom_hline(yintercept = c(params$min.nfeature.rna, params$max.nfeature.rna), linetype = "dashed", color = "firebrick") +
     labs(title = paste0(ln, " — nFeature_RNA"), x = NULL, y = "Genes") +
-    theme_classic(base_size = 9) + theme(legend.position = "none")
+    theme.hbv + theme(legend.position = "none")
 
-  p_nc <- ggplot(qc_df, aes(x = hto_global, y = nCount_RNA, fill = hto_global)) +
+  p.nc <- ggplot(qc.dt, aes(x = hto.fac, y = nCount_RNA, fill = hto.fac)) +
     geom_violin(scale = "width", alpha = 0.75, trim = TRUE) +
     scale_y_log10() +
     labs(title = paste0(ln, " — nCount_RNA (log10)"), x = NULL, y = "UMIs") +
-    theme_classic(base_size = 9) + theme(legend.position = "none")
+    theme.hbv + theme(legend.position = "none")
 
-  p_mt <- ggplot(qc_df, aes(x = hto_global, y = percent.mt, fill = hto_global)) +
+  p.mt <- ggplot(qc.dt, aes(x = hto.fac, y = percent.mt, fill = hto.fac)) +
     geom_violin(scale = "width", alpha = 0.75, trim = TRUE) +
-    geom_hline(yintercept = params$max_percent_mt, linetype = "dashed", color = "firebrick") +
+    geom_hline(yintercept = params$max.percent.mt, linetype = "dashed", color = "firebrick") +
     labs(title = paste0(ln, " — percent.mt (%)"), x = NULL, y = "% MT") +
-    theme_classic(base_size = 9) + theme(legend.position = "none")
+    theme.hbv + theme(legend.position = "none")
 
-  qc_plot_list[[ln]] <- p_nf | p_nc | p_mt
+  qc.plot.list[[ln]] <- p.nf | p.nc | p.mt
+
+  # Per-lane nCount vs nFeature scatter colored by percent.mt for library sanity check
+  qc.scat.list[[ln]] <- ggplot(qc.dt, aes(x = nCount_RNA, y = nFeature_RNA, color = pmin(percent.mt, 25))) +
+    geom_point(size = 0.45, alpha = 0.45) +
+    geom_hline(yintercept = c(params$min.nfeature.rna, params$max.nfeature.rna), linetype = "dashed", color = "firebrick3", linewidth = 0.4) +
+    scale_x_log10(labels = comma) +
+    scale_color_gradient(low = "#2C7BB6", high = "#D7191C", name = "% MT\n(cap 25)") +
+    labs(title = ln, x = "nCount_RNA (log10)", y = "nFeature_RNA") +
+    theme.hbv
 
   # Subset to final clean QC cells and normalize for downstream Phase 2
-  clean_sub <- subset(obj, cells = colnames(obj)[obj$final_qc_pass])
-  clean_sub <- NormalizeData(clean_sub, assay = "RNA", normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
-  clean_sub <- NormalizeData(clean_sub, assay = "ADT", normalization.method = "CLR", margin = 2, verbose = FALSE)
+  clean.sub <- subset(obj, cells = colnames(obj)[obj$final_qc_pass])
+  clean.sub <- NormalizeData(clean.sub, assay = "RNA", normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
+  clean.sub <- NormalizeData(clean.sub, assay = "ADT", normalization.method = "CLR", margin = 2, verbose = FALSE)
 
-  lane_objects[[ln]] <- clean_sub
+  lane.objects[[ln]] <- clean.sub
 }
 ```
 
 ### 3.1 HTO Stain & Active-Tag Demultiplexing Audit
 
-```{r tag-audit}
-tag_audit_all <- bind_rows(tag_audit_list)
+```{r tag-audit, fig.width=11.5, fig.height=5.5}
+tag.audit.dt <- rbindlist(tag.audit.list)
 kable(
-  tag_audit_all,
+  tag.audit.dt,
   caption = "Table 3. Per-Lane HTO Stain Diagnostics & HTODemux Inclusion Audit"
 )
+
+# Visual sanity check: log10 total HTO UMI per tag showing active PBMC tags vs unstained LN reference tags
+tag.audit.dt[, status.label := ifelse(included.in.demux, "Active (in HTODemux)", "Unstained / Excluded")]
+ggplot(tag.audit.dt, aes(x = hashtag.id, y = total.umi + 1, fill = status.label)) +
+  geom_col(color = "white", width = 0.72) +
+  facet_wrap(~ lane, scales = "free_x", ncol = 3) +
+  scale_y_log10(labels = comma) +
+  scale_fill_manual(values = c("Active (in HTODemux)" = "#2C7BB6", "Unstained / Excluded" = "grey75"), name = NULL) +
+  labs(
+    title = "Total HTO UMI per Hashtag Across All 5 Lanes (log10 scale)",
+    subtitle = "Unstained batch-reference LN tags in _T lanes are retained in the HTO assay but excluded from HTODemux",
+    x = NULL, y = "Total UMI + 1 (log10)"
+  ) +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7.5), legend.position = "top")
 ```
 
 ### 3.2 HTO × Souporcell Purity Summary (Zero Hashtag Swap Verification)
 
 ```{r concordance-tables}
-purity_all <- bind_rows(purity_list)
+purity.all.dt <- rbindlist(purity.list)
 kable(
-  purity_all,
+  purity.all.dt,
   caption = "Table 4. Per-HTO Dominant Souporcell SNP-Cluster Purity & Shared-Cluster Audit"
 )
 
-all_pass <- all(purity_all$concordance_pass)
-cat(sprintf("Overall HTO x Souporcell concordance check (>=90%% purity for every active HTO): %s\n", ifelse(all_pass, "PASS", "FAIL")))
+all.pass <- all(purity.all.dt$concordance.pass)
+cat(sprintf(
+  "Overall HTO x Souporcell concordance check (>=90%% purity for every active HTO): %s\n",
+  ifelse(all.pass, "PASS", "FAIL (inspect rows below 90% in Table 4)")
+))
 ```
 
 ```{r concordance-contingency, results='asis'}
-for (ln in names(cont_list)) {
+for (ln in names(cont.list)) {
   cat(sprintf("\n#### Contingency Table: %s\n\n", ln))
-  print(kable(cont_list[[ln]], caption = paste0(ln, " — Full HTODemux x Souporcell Counts")))
+  print(kable(cont.list[[ln]], caption = paste0(ln, " — Full HTODemux x Souporcell Counts")))
   cat("\n")
 }
 ```
 
 ```{r concordance-heatmaps, fig.width=12, fig.height=14}
-wrap_plots(heat_plot_list, ncol = 2) +
+wrap_plots(heat.plot.list, ncol = 2) +
   plot_annotation(title = "HTO Singlet × Souporcell SNP Cluster Concordance Across All 5 Lanes")
 ```
 
 ## 4. Per-Lane QC Diagnostics & Attrition Waterfall
 
 ```{r qc-violins, fig.width=12, fig.height=15}
-wrap_plots(qc_plot_list, ncol = 1)
+wrap_plots(qc.plot.list, ncol = 1)
 ```
 
-```{r qc-waterfall}
-waterfall_all <- bind_rows(waterfall_list)
-waterfall_wide <- waterfall_all %>%
-  select(step, lane, n_cells) %>%
-  pivot_wider(names_from = lane, values_from = n_cells)
-kable(waterfall_wide, caption = "Table 5. Step-by-Step QC Attrition Waterfall (Cell Counts per Lane)")
+```{r qc-scatter, fig.width=12, fig.height=6.5}
+wrap_plots(qc.scat.list, ncol = 3) +
+  plot_annotation(title = "Per-Lane Library Complexity: nCount_RNA vs nFeature_RNA Colored by % Mitochondrial Reads")
+```
 
-waterfall_pct <- waterfall_all %>%
-  select(step, lane, pct_of_raw) %>%
-  pivot_wider(names_from = lane, values_from = pct_of_raw)
-kable(waterfall_pct, caption = "Table 6. Step-by-Step QC Retention (% of Raw CellRanger Filtered Droplets)")
+```{r qc-waterfall, fig.width=11, fig.height=4.5}
+waterfall.dt <- rbindlist(waterfall.list)
+waterfall.wide.dt <- dcast(waterfall.dt, step ~ lane, value.var = "n.cells")
+kable(waterfall.wide.dt, caption = "Table 5. Step-by-Step QC Attrition Waterfall (Cell Counts per Lane)")
+
+waterfall.pct.dt <- dcast(waterfall.dt, step ~ lane, value.var = "pct.of.raw")
+kable(waterfall.pct.dt, caption = "Table 6. Step-by-Step QC Retention (% of Raw CellRanger Filtered Droplets)")
+
+# Visual sanity check: retention curve across all 7 QC filtering steps
+step.levels <- unique(waterfall.dt$step)
+waterfall.dt[, step.fac := factor(step, levels = step.levels)]
+ggplot(waterfall.dt, aes(x = step.fac, y = pct.of.raw, color = lane, group = lane)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.5) +
+  coord_cartesian(ylim = c(50, 102)) +
+  labs(
+    title = "QC Retention Waterfall Across All 5 Lanes",
+    x = NULL, y = "% of Raw CellRanger Droplets Retained", color = "Lane"
+  ) +
+  theme.hbv +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
 ```
 
 ```{r doublet-cross}
-dbl_cross_all <- bind_rows(dbl_cross_list)
-dbl_summary <- dbl_cross_all %>%
-  group_by(lane) %>%
-  summarise(
-    total_raw          = sum(n_cells),
-    hto_doublet        = sum(n_cells[hto_global == "Doublet"]),
-    hto_negative       = sum(n_cells[hto_global == "Negative"]),
-    soup_doublet       = sum(n_cells[soup_status == "doublet"]),
-    soup_unassigned    = sum(n_cells[soup_status == "unassigned"]),
-    scDblFinder_doublet = sum(n_cells[scDblFinder_label == "doublet"]),
-    cd3_cd19_coexpr    = sum(n_cells[tb_label == "CD3E+CD19+"]),
-    .groups = "drop"
-  )
-kable(dbl_summary, caption = "Table 7. Doublet & Negative Detection Summary by Method per Lane")
+dbl.cross.dt <- rbindlist(dbl.cross.list)
+dbl.summary.dt <- dbl.cross.dt[, .(
+  total.raw           = sum(n.cells),
+  hto.doublet         = sum(n.cells[hto_global == "Doublet"]),
+  hto.negative        = sum(n.cells[hto_global == "Negative"]),
+  soup.doublet        = sum(n.cells[soup_status == "doublet"]),
+  soup.unassigned     = sum(n.cells[soup_status == "unassigned"]),
+  scdblfinder.doublet = sum(n.cells[scdbl.label == "doublet"]),
+  cd3.cd19.coexpr     = sum(n.cells[tb.label == "CD3E+CD19+"])
+), by = lane]
+setorder(dbl.summary.dt, lane)
+kable(dbl.summary.dt, caption = "Table 7. Doublet & Negative Detection Summary by Method per Lane")
 ```
 
 ## 5. Merge Clean QC'd Seurat v5 Checkpoint & Cohort Summary
 
-```{r merge-and-save}
-clean_merged <- merge(
-  x = lane_objects[[1]],
-  y = lane_objects[2:length(lane_objects)]
+```{r merge-and-save, fig.width=12, fig.height=5.2}
+clean.merged <- merge(
+  x = lane.objects[[1]],
+  y = lane.objects[2:length(lane.objects)]
 )
-clean_merged <- JoinLayers(clean_merged, assay = "RNA")
+clean.merged <- JoinLayers(clean.merged, assay = "RNA")
 
 # Re-enforce 3-level Study.arm factor and Over100/Under100 factor after merge
-clean_merged$Study.arm <- factor(
-  as.character(clean_merged$Study.arm),
+clean.merged$Study.arm <- factor(
+  as.character(clean.merged$Study.arm),
   levels = c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG")
 )
-clean_merged$hbsab_over100 <- factor(
-  as.character(clean_merged$hbsab_over100),
+clean.merged$hbsab_over100 <- factor(
+  as.character(clean.merged$hbsab_over100),
   levels = c("Over100", "Under100")
 )
 
 # Donor-level TCR clone size across clean merged cells
-clone_tbl <- clean_merged@meta.data %>%
-  filter(has_tcr, !is.na(CTaa)) %>%
-  count(participant_id, tissue, CTaa, name = "tcr_clone_size_donor")
+merged.md.dt <- as.data.table(clean.merged@meta.data, keep.rownames = "cell.barcode.row")
+clone.dt <- merged.md.dt[
+  has_tcr == TRUE & !is.na(CTaa),
+  .(tcr.clone.size.donor = .N),
+  by = .(participant_id, tissue, CTaa)
+]
+merged.md.dt <- merge(merged.md.dt, clone.dt, by = c("participant_id", "tissue", "CTaa"), all.x = TRUE, sort = FALSE)
+merged.md.dt <- merged.md.dt[match(colnames(clean.merged), cell.barcode.row)]
+merged.md.dt[, tcr.clone.size.donor := ifelse(has_tcr, tcr.clone.size.donor, NA_integer_)]
+stopifnot(identical(merged.md.dt$cell.barcode.row, colnames(clean.merged)))
+# Preserve checkpoint schema key tcr_clone_size_donor
+clean.merged$tcr_clone_size_donor <- merged.md.dt$tcr.clone.size.donor
 
-meta_tmp <- clean_merged@meta.data %>%
-  rownames_to_column("cell_barcode_row") %>%
-  left_join(clone_tbl, by = c("participant_id", "tissue", "CTaa")) %>%
-  mutate(tcr_clone_size_donor = ifelse(has_tcr, tcr_clone_size_donor, NA_integer_))
-rownames(meta_tmp) <- meta_tmp$cell_barcode_row
-meta_tmp$cell_barcode_row <- NULL
-clean_merged$tcr_clone_size_donor <- meta_tmp[colnames(clean_merged), "tcr_clone_size_donor"]
+# Cohort summary across all 3 Study.arm factor levels (explicit CJ grid keeps empty arms visible)
+arm.grid.dt <- CJ(
+  Study.arm     = factor(study.arm.levels, levels = study.arm.levels),
+  tissue        = "PBMC",
+  hbsab_over100 = factor(c("Over100", "Under100"), levels = c("Over100", "Under100")),
+  sorted        = FALSE
+)
+arm.obs.dt <- merged.md.dt[, .(
+  n.donors     = uniqueN(participant_id),
+  n.cells      = .N,
+  n.with.tcr   = sum(has_tcr),
+  pct.with.tcr = round(100 * mean(has_tcr), 1)
+), by = .(Study.arm, tissue, hbsab_over100)]
 
-# Cohort summaries
-arm_summary <- clean_merged@meta.data %>%
-  group_by(Study.arm, tissue, hbsab_over100, .drop = FALSE) %>%
-  summarise(
-    n_donors    = n_distinct(participant_id),
-    n_cells     = n(),
-    n_with_tcr  = sum(has_tcr),
-    pct_with_tcr = ifelse(n() > 0, round(100 * mean(has_tcr), 1), NA_real_),
-    .groups = "drop"
-  ) %>%
-  filter(n_cells > 0 | tissue == "PBMC")
-kable(arm_summary, caption = "Table 8. Clean QC'd Cells & Donors by Study Arm, Tissue, and Responder Status")
+arm.summary.dt <- merge(arm.grid.dt, arm.obs.dt, by = c("Study.arm", "tissue", "hbsab_over100"), all.x = TRUE, sort = FALSE)
+for (col in c("n.donors", "n.cells", "n.with.tcr")) {
+  set(arm.summary.dt, i = which(is.na(arm.summary.dt[[col]])), j = col, value = 0L)
+}
+kable(arm.summary.dt, caption = "Table 8. Clean QC'd Cells & Donors by Study Arm, Tissue, and Responder Status")
 
-donor_lane_tbl <- clean_merged@meta.data %>%
-  count(participant_id, orig.ident, name = "n_cells") %>%
-  pivot_wider(names_from = orig.ident, values_from = n_cells, values_fill = 0L)
+# Participant x lane cell counts & TCR pairing
+donor.lane.dt <- dcast(
+  merged.md.dt[, .(n.cells = .N), by = .(participant_id, orig.ident)],
+  participant_id ~ orig.ident,
+  value.var = "n.cells",
+  fill = 0L
+)
+donor.meta.dt <- merged.md.dt[, .(
+  total.cells  = .N,
+  pct.with.tcr = round(100 * mean(has_tcr), 1)
+), by = .(participant_id, tissue, Study.arm, Age, Sex, sample_visit, elisa_at_sample_visit, elisa_final, hbsab_over100)]
+donor.meta.dt <- merge(donor.meta.dt, donor.lane.dt, by = "participant_id", all.x = TRUE, sort = FALSE)
+setorder(donor.meta.dt, Study.arm, participant_id)
+kable(donor.meta.dt, caption = "Table 9. Participant × Lane Cell Counts, Clinical/Serology Metadata, and TCR Pairing")
 
-donor_meta_tbl <- clean_merged@meta.data %>%
-  group_by(participant_id, tissue, Study.arm, Age, Sex, sample_visit, elisa_at_sample_visit, elisa_final, hbsab_over100) %>%
-  summarise(
-    total_cells  = n(),
-    pct_with_tcr = round(100 * mean(has_tcr), 1),
-    .groups = "drop"
-  ) %>%
-  left_join(donor_lane_tbl, by = "participant_id") %>%
-  arrange(Study.arm, participant_id)
-kable(donor_meta_tbl, caption = "Table 9. Participant × Lane Cell Counts, Clinical/Serology Metadata, and TCR Pairing")
+# Sanity-check plot: donor x lane stacked cell counts and TCR pairing rate
+donor.long.dt <- merged.md.dt[, .(n.cells = .N), by = .(participant_id, Study.arm, orig.ident)]
+pid.order <- donor.meta.dt[order(total.cells), participant_id]
+donor.long.dt[, participant_id := factor(participant_id, levels = pid.order)]
+donor.meta.dt[, pid.fac := factor(participant_id, levels = pid.order)]
+
+p.don.cells <- ggplot(donor.long.dt, aes(x = n.cells, y = participant_id, fill = orig.ident)) +
+  geom_col(color = "white", linewidth = 0.2) +
+  facet_grid(Study.arm ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Clean PBMC Cells per Donor by 10x Lane", x = "Clean Cells (n)", y = NULL, fill = "Lane") +
+  theme.hbv +
+  theme(legend.position = "top")
+
+p.don.tcr <- ggplot(donor.meta.dt, aes(x = pct.with.tcr, y = pid.fac, fill = hbsab_over100)) +
+  geom_col(color = "white", width = 0.7) +
+  geom_text(aes(label = sprintf("%.0f%%", pct.with.tcr)), hjust = -0.15, size = 2.8) +
+  facet_grid(Study.arm ~ ., scales = "free_y", space = "free_y") +
+  scale_fill_manual(values = c("Over100" = "#2C7BB6", "Under100" = "#D7191C"), name = "HBsAb") +
+  coord_cartesian(xlim = c(0, 112)) +
+  labs(title = "TCR Pairing Rate per Donor", x = "% Cells w/ TCR", y = NULL) +
+  theme.hbv +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), legend.position = "top")
+
+p.don.cells + p.don.tcr + plot_layout(widths = c(1.6, 1))
+donor.meta.dt[, pid.fac := NULL]
 
 # Store audit tables in Misc slot for downstream reference
-Misc(clean_merged, "phase1_qc_tables") <- list(
-  lane_input_audit = lane_input_audit,
-  tag_audit        = tag_audit_all,
-  purity_summary   = purity_all,
-  contingency      = cont_list,
-  waterfall        = waterfall_all,
-  doublet_summary  = dbl_summary,
-  arm_summary      = arm_summary,
-  donor_summary    = donor_meta_tbl
+SeuratObject::Misc(clean.merged, "phase1_qc_tables") <- list(
+  lane_input_audit = lane.input.dt,
+  tag_audit        = tag.audit.dt,
+  purity_summary   = purity.all.dt,
+  contingency      = cont.list,
+  waterfall        = waterfall.dt,
+  doublet_summary  = dbl.summary.dt,
+  arm_summary      = arm.summary.dt,
+  donor_summary    = donor.meta.dt
 )
 
-if (isTRUE(params$save_checkpoint)) {
-  ckpt_path <- file.path(params$hub_dir, params$checkpoint_relpath)
-  dir.create(dirname(ckpt_path), showWarnings = FALSE, recursive = TRUE)
-  qs2::qs_save(clean_merged, ckpt_path)
+if (isTRUE(params$save.checkpoint)) {
+  ckpt.path <- file.path(params$hub.dir, params$checkpoint.relpath)
+  dir.create(dirname(ckpt.path), showWarnings = FALSE, recursive = TRUE)
+  qs2::qs_save(clean.merged, ckpt.path)
   cat(sprintf(
     "Saved clean QC'd Seurat v5 checkpoint: %s (%.1f MB | %d cells | assays: %s)\n",
-    ckpt_path,
-    file.info(ckpt_path)$size / 1024^2,
-    ncol(clean_merged),
-    paste(SeuratObject::Assays(clean_merged), collapse = ", ")
+    ckpt.path,
+    file.info(ckpt.path)$size / 1024^2,
+    ncol(clean.merged),
+    paste(SeuratObject::Assays(clean.merged), collapse = ", ")
   ))
 }
 ```

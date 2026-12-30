@@ -1,181 +1,196 @@
 # ==============================================================================
 # 05b_helpers.R
-# Pure, unit-testable helper functions for Phase 2 PBMC CD4 / AIM scRNA-seq +
-# TCR analysis:
-#   1. Clean HVG selection (excluding TCR/IG VDJ segments so clones don't drive UMAP)
+# Pure, unit-testable data.table helper functions for Phase 2 PBMC CD4 / AIM
+# scRNA-seq + TCR analysis:
+#   1. Clean HVG selection (excluding TCR/IG V(D)J segments)
 #   2. Broad PBMC lineage gating & purified CD4 extraction
 #   3. Harmony CD4 subcluster & OX40+/AIM compartment annotation (separating
 #      FOXP3- AIM helper subsets from OX40hi FOXP3+ Tregs)
 #   4. Donor-level subset frequency comparisons (Wilcoxon + Spearman, zero-filled)
 #   5. Exact sparse-matrix donor-level pseudobulk aggregation & DESeq2 DE
 #      (zero single-cell p-value inflation; zero ID mangling)
-#   6. Donor-level fgsea pathway enrichment & VST pathway scoring
+#   6. Donor-level fgsea pathway enrichment & VST pathway z-scores
 #   7. PBMC <-> Draining LN TCRbeta clonal bridge (raw LN VDJ + Souporcell
 #      singlets, annotated LN CD4/Tfh subsets, autologous vs public sharing,
 #      and IEDB Hepatitis B epitope matching)
+#
+# Naming convention:
+#   - All helper functions, arguments, internal objects, and working columns
+#     use period-separated names.
+#   - External package/file schemas (Seurat, DESeq2, fgsea, CellRanger VDJ,
+#     Souporcell, IEDB CSV, LN reference objects) are preserved verbatim at
+#     boundaries and documented inline.
 # ==============================================================================
 
 suppressPackageStartupMessages({
-  library(dplyr)
-  library(tidyr)
-  library(tibble)
-  library(stringr)
-  library(Matrix)
+  library(data.table)   # Primary tabular format ([i, j, by], CJ, merge, rbindlist)
+  library(stringr)      # Consistent regex helpers
+  library(Matrix)       # Sparse count matrix algebra
 })
 
-.STUDY_ARM_LEVELS_05B <- c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG")
+study.arm.levels.05b <- c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG")
 
-#' Select variable features on RNA while excluding clonotypic TCR/BCR V(D)J segments.
-select_clean_hvgs <- function(
-    seurat_obj,
-    nfeatures            = 3000L,
-    exclude_receptor_vdj = TRUE,
-    exclude_mt_ribo      = FALSE,
-    min_hvgs             = 20L
+# ------------------------------------------------------------------------------
+# Select variable features on RNA while excluding clonotypic TCR/BCR V(D)J
+# segments so expanded T-cell clones never distort PCA/Harmony/UMAP geometry.
+# ------------------------------------------------------------------------------
+select.clean.hvgs <- function(
+    seurat.obj,
+    n.features           = 3000L,
+    exclude.receptor.vdj = TRUE,
+    exclude.mt.ribo      = FALSE,
+    min.hvgs             = 20L
 ) {
-  if (!inherits(seurat_obj, "Seurat") || !("RNA" %in% SeuratObject::Assays(seurat_obj))) {
-    stop("seurat_obj must be a Seurat object containing an 'RNA' assay.")
+  if (!inherits(seurat.obj, "Seurat") || !("RNA" %in% SeuratObject::Assays(seurat.obj))) {
+    stop("seurat.obj must be a Seurat object containing an 'RNA' assay.")
   }
-  if (!is.numeric(nfeatures) || length(nfeatures) != 1L || nfeatures < min_hvgs) {
-    stop(sprintf("nfeatures must be >= %d.", min_hvgs))
+  if (!is.numeric(n.features) || length(n.features) != 1L || n.features < min.hvgs) {
+    stop(sprintf("n.features must be >= %d.", min.hvgs))
   }
 
-  obj_tmp <- Seurat::FindVariableFeatures(
-    seurat_obj,
+  obj.tmp <- Seurat::FindVariableFeatures(
+    seurat.obj,
     assay            = "RNA",
     selection.method = "vst",
-    nfeatures        = as.integer(nfeatures),
+    nfeatures        = as.integer(n.features),
     verbose          = FALSE
   )
-  hvgs <- SeuratObject::VariableFeatures(obj_tmp, assay = "RNA")
+  hvgs <- SeuratObject::VariableFeatures(obj.tmp, assay = "RNA")
 
-  if (isTRUE(exclude_receptor_vdj)) {
-    # Exclude variable/diversity/joining TCR & IG segments (keep constant/signaling genes if desired, or strip V/D/J)
+  if (isTRUE(exclude.receptor.vdj)) {
+    # Strip variable/diversity/joining TCR and IG segments
     hvgs <- hvgs[!grepl("^(TR[ABDG][VDJ]|IG[HKL][VDJ])", hvgs)]
   }
-  if (isTRUE(exclude_mt_ribo)) {
+  if (isTRUE(exclude.mt.ribo)) {
     hvgs <- hvgs[!grepl("^(MT-|RP[SL][0-9])", hvgs)]
   }
-  if (length(hvgs) < min_hvgs) {
-    stop(sprintf("Only %d HVGs remained after filtering (< %d minimum).", length(hvgs), min_hvgs))
+  if (length(hvgs) < min.hvgs) {
+    stop(sprintf("Only %d HVGs remained after filtering (< %d minimum).", length(hvgs), min.hvgs))
   }
   hvgs
 }
 
-#' Compute exact cluster-level mean expression on expm1(data) scale without
-#' Seurat AverageExpression's "g"-prefix column-name mangling.
-compute_cluster_average_expm1 <- function(seurat_obj, features, cluster_vec, assay = "RNA") {
-  if (!inherits(seurat_obj, "Seurat") || !(assay %in% SeuratObject::Assays(seurat_obj))) {
-    stop(sprintf("seurat_obj must be a Seurat object containing assay '%s'.", assay))
+# ------------------------------------------------------------------------------
+# Compute exact cluster-level mean expression on expm1(data) scale via sparse
+# matrix multiplication (avoids Seurat AverageExpression's "g"-prefix mangling).
+# ------------------------------------------------------------------------------
+compute.cluster.average.expm1 <- function(seurat.obj, features, cluster.vec, assay = "RNA") {
+  if (!inherits(seurat.obj, "Seurat") || !(assay %in% SeuratObject::Assays(seurat.obj))) {
+    stop(sprintf("seurat.obj must be a Seurat object containing assay '%s'.", assay))
   }
-  if (length(cluster_vec) != ncol(seurat_obj) || anyNA(cluster_vec)) {
-    stop("cluster_vec must match ncol(seurat_obj) with no NAs.")
+  if (length(cluster.vec) != ncol(seurat.obj) || anyNA(cluster.vec)) {
+    stop("cluster.vec must match ncol(seurat.obj) with no NAs.")
   }
-  cl_chr <- as.character(cluster_vec)
-  cl_levels <- unique(cl_chr)
-  # Sort numerically if all cluster IDs are integers, else lexicographically
-  if (all(grepl("^[0-9]+$", cl_levels))) {
-    cl_levels <- as.character(sort(as.integer(cl_levels)))
+  cl.chr <- as.character(cluster.vec)
+  cl.levels <- unique(cl.chr)
+  # Sort numerically when all cluster IDs are integers; otherwise lexicographically
+  if (all(grepl("^[0-9]+$", cl.levels))) {
+    cl.levels <- as.character(sort(as.integer(cl.levels)))
   } else {
-    cl_levels <- sort(cl_levels)
+    cl.levels <- sort(cl.levels)
   }
-  cl_fac <- factor(cl_chr, levels = cl_levels)
+  cl.fac <- factor(cl.chr, levels = cl.levels)
 
-  present_feats <- intersect(features, rownames(seurat_obj[[assay]]))
-  if (length(present_feats) == 0L) {
+  present.feats <- intersect(features, rownames(seurat.obj[[assay]]))
+  if (length(present.feats) == 0L) {
     stop("None of the requested features are present in the assay.")
   }
 
-  data_mat <- SeuratObject::LayerData(seurat_obj[[assay]], layer = "data")[present_feats, , drop = FALSE]
-  expm1_mat <- expm1(data_mat)
+  data.mat <- SeuratObject::LayerData(seurat.obj[[assay]], layer = "data")[present.feats, , drop = FALSE]
+  expm1.mat <- expm1(data.mat)
 
-  # Build sparse cell x cluster indicator without intercept mangling
   ind <- Matrix::sparseMatrix(
-    i = seq_len(ncol(seurat_obj)),
-    j = as.integer(cl_fac),
+    i = seq_len(ncol(seurat.obj)),
+    j = as.integer(cl.fac),
     x = 1,
-    dims = c(ncol(seurat_obj), length(cl_levels)),
-    dimnames = list(colnames(seurat_obj), cl_levels)
+    dims = c(ncol(seurat.obj), length(cl.levels)),
+    dimnames = list(colnames(seurat.obj), cl.levels)
   )
-  cl_sizes <- pmax(as.numeric(Matrix::colSums(ind)), 1)
-  avg_mat <- as.matrix(expm1_mat %*% ind)
-  avg_mat <- sweep(avg_mat, 2, cl_sizes, FUN = "/")
+  cl.sizes <- pmax(as.numeric(Matrix::colSums(ind)), 1)
+  avg.mat <- as.matrix(expm1.mat %*% ind)
+  avg.mat <- sweep(avg.mat, 2, cl.sizes, FUN = "/")
 
-  # Fill any absent requested features with 0 so downstream rules never subscript-fail
-  full_mat <- matrix(
+  # Fill any absent requested features with 0 so downstream rules never fail
+  full.mat <- matrix(
     0,
     nrow = length(features),
-    ncol = length(cl_levels),
-    dimnames = list(features, cl_levels)
+    ncol = length(cl.levels),
+    dimnames = list(features, cl.levels)
   )
-  full_mat[present_feats, ] <- avg_mat[present_feats, , drop = FALSE]
-  full_mat
+  full.mat[present.feats, ] <- avg.mat[present.feats, , drop = FALSE]
+  full.mat
 }
 
-#' Deterministic rule-based broad PBMC lineage classification + cell-level CD4 purity filter.
-classify_broad_pbmc_clusters <- function(seurat_obj, cluster_col = "seurat_clusters") {
-  if (!inherits(seurat_obj, "Seurat")) stop("seurat_obj must be a Seurat object.")
-  if (!(cluster_col %in% colnames(seurat_obj@meta.data))) {
-    stop(sprintf("Column '%s' not found in seurat_obj@meta.data.", cluster_col))
+# ------------------------------------------------------------------------------
+# Deterministic rule-based broad PBMC lineage classification plus a cell-level
+# raw-count purity guard excluding rare B/myeloid/platelet/CD8 hitchhikers.
+# Default cluster.col = "seurat_clusters" matches Seurat's built-in column.
+# ------------------------------------------------------------------------------
+classify.broad.pbmc.clusters <- function(seurat.obj, cluster.col = "seurat_clusters") {
+  if (!inherits(seurat.obj, "Seurat")) stop("seurat.obj must be a Seurat object.")
+  if (!(cluster.col %in% colnames(seurat.obj@meta.data))) {
+    stop(sprintf("Column '%s' not found in seurat.obj@meta.data.", cluster.col))
   }
 
-  req_markers <- c(
+  req.markers <- c(
     "CD3D", "CD3E", "CD4", "CD40LG", "FOXP3", "TNFRSF4",
     "CD8A", "CD8B", "TRDC", "NCAM1", "NKG7", "GZMB",
     "FCGR3A", "MS4A1", "CD14", "PPBP"
   )
-  cl_vec <- as.character(seurat_obj@meta.data[[cluster_col]])
-  avg_mat <- compute_cluster_average_expm1(seurat_obj, req_markers, cl_vec, assay = "RNA")
-  cl_counts <- table(factor(cl_vec, levels = colnames(avg_mat)))
+  cl.vec <- as.character(seurat.obj@meta.data[[cluster.col]])
+  avg.mat <- compute.cluster.average.expm1(seurat.obj, req.markers, cl.vec, assay = "RNA")
+  cl.counts <- table(factor(cl.vec, levels = colnames(avg.mat)))
 
-  cl_tbl <- as_tibble(t(avg_mat), rownames = "cluster") %>%
-    mutate(
-      n_cells  = as.integer(cl_counts[cluster]),
-      cd3_mean = (CD3D + CD3E) / 2,
-      cd8_mean = (CD8A + CD8B) / 2,
-      broad_lineage = case_when(
-        MS4A1 >= 3.0 & cd3_mean < 1.5 ~ "B_cell",
-        (CD14 >= 2.0 | PPBP >= 5.0 | FCGR3A >= 1.5) & cd3_mean < 1.5 ~ "Myeloid_Platelet",
-        (NCAM1 >= 0.4 | TRDC >= 0.8) & FCGR3A >= 1.0 & NKG7 >= 10.0 & CD8B < 3.5 & CD4 < 0.25 ~ "NK_gdT",
-        cd8_mean >= 1.2 & cd8_mean > 2.0 * pmax(CD4, 0.05) ~ "CD8_T",
-        cd3_mean >= 1.0 & (CD4 >= 0.30 | FOXP3 >= 1.0 | CD40LG >= 0.25 | TNFRSF4 >= 1.0) & cd8_mean < 2.0 ~ "CD4_T",
-        (CD4 + CD40LG + FOXP3) >= cd8_mean & cd3_mean >= 0.5 ~ "CD4_T",
-        cd3_mean >= 0.5 ~ "CD8_T",
-        TRUE ~ "Other_NonT"
-      )
-    )
+  cl.dt <- as.data.table(t(avg.mat), keep.rownames = "cluster")
+  cl.dt[, `:=`(
+    n.cells  = as.integer(cl.counts[cluster]),
+    cd3.mean = (CD3D + CD3E) / 2,
+    cd8.mean = (CD8A + CD8B) / 2
+  )]
+  cl.dt[, broad.lineage := fcase(
+    MS4A1 >= 3.0 & cd3.mean < 1.5,                                                      "B_cell",
+    (CD14 >= 2.0 | PPBP >= 5.0 | FCGR3A >= 1.5) & cd3.mean < 1.5,                       "Myeloid_Platelet",
+    (NCAM1 >= 0.4 | TRDC >= 0.8) & FCGR3A >= 1.0 & NKG7 >= 10.0 & CD8B < 3.5 & CD4 < 0.25, "NK_gdT",
+    cd8.mean >= 1.2 & cd8.mean > 2.0 * pmax(CD4, 0.05),                                 "CD8_T",
+    cd3.mean >= 1.0 & (CD4 >= 0.30 | FOXP3 >= 1.0 | CD40LG >= 0.25 | TNFRSF4 >= 1.0) & cd8.mean < 2.0, "CD4_T",
+    (CD4 + CD40LG + FOXP3) >= cd8.mean & cd3.mean >= 0.5,                               "CD4_T",
+    cd3.mean >= 0.5,                                                                    "CD8_T",
+    default =                                                                           "Other_NonT"
+  )]
 
-  lin_map <- stats::setNames(cl_tbl$broad_lineage, cl_tbl$cluster)
-  cell_lineage <- unname(lin_map[cl_vec])
+  lin.map <- stats::setNames(cl.dt$broad.lineage, cl.dt$cluster)
+  cell.lineage <- unname(lin.map[cl.vec])
 
-  # Cell-level purity guard on raw counts to exclude rare non-CD4 hitchhikers inside CD4 clusters
-  raw_counts <- SeuratObject::LayerData(seurat_obj[["RNA"]], layer = "counts")
-  get_raw <- function(g) {
-    if (g %in% rownames(raw_counts)) as.numeric(raw_counts[g, ]) else rep(0, ncol(raw_counts))
+  # Cell-level raw-count purity guard to exclude non-CD4 hitchhikers inside CD4 clusters
+  raw.counts <- SeuratObject::LayerData(seurat.obj[["RNA"]], layer = "counts")
+  get.raw <- function(g) {
+    if (g %in% rownames(raw.counts)) as.numeric(raw.counts[g, ]) else rep(0, ncol(raw.counts))
   }
-  c_ms4a1 <- get_raw("MS4A1")
-  c_cd14  <- get_raw("CD14")
-  c_ppbp  <- get_raw("PPBP")
-  c_cd8a  <- get_raw("CD8A")
-  c_cd8b  <- get_raw("CD8B")
-  c_cd4   <- get_raw("CD4")
+  c.ms4a1 <- get.raw("MS4A1")
+  c.cd14  <- get.raw("CD14")
+  c.ppbp  <- get.raw("PPBP")
+  c.cd8a  <- get.raw("CD8A")
+  c.cd8b  <- get.raw("CD8B")
+  c.cd4   <- get.raw("CD4")
 
-  is_hitchhiker <- (c_ms4a1 > 0) | (c_cd14 > 0) | (c_ppbp > 2) | (c_cd8a > 1 & c_cd8b > 1 & c_cd4 == 0)
-  keep_cd4_cells <- (cell_lineage == "CD4_T") & (!is_hitchhiker)
+  is.hitchhiker <- (c.ms4a1 > 0) | (c.cd14 > 0) | (c.ppbp > 2) | (c.cd8a > 1 & c.cd8b > 1 & c.cd4 == 0)
+  keep.cd4.cells <- (cell.lineage == "CD4_T") & (!is.hitchhiker)
 
   list(
-    cluster_summary = cl_tbl,
-    cell_lineage    = cell_lineage,
-    keep_cd4_cells  = keep_cd4_cells
+    cluster.summary.dt = cl.dt,
+    cell.lineage       = cell.lineage,
+    keep.cd4.cells     = keep.cd4.cells
   )
 }
 
-#' Annotate reclustered CD4 T-cell subclusters into AIM / Treg / Memory compartments
-#' and derive cell-level AIM boolean indicators.
-annotate_cd4_aim_subclusters <- function(cd4_obj, cluster_col = "seurat_clusters") {
-  if (!inherits(cd4_obj, "Seurat")) stop("cd4_obj must be a Seurat object.")
-  if (!(cluster_col %in% colnames(cd4_obj@meta.data))) {
-    stop(sprintf("Column '%s' not found in cd4_obj@meta.data.", cluster_col))
+# ------------------------------------------------------------------------------
+# Annotate reclustered CD4 T-cell subclusters into AIM / Treg / Memory
+# compartments and compute cluster-free transcript AIM indicator flags.
+# ------------------------------------------------------------------------------
+annotate.cd4.aim.subclusters <- function(cd4.obj, cluster.col = "seurat_clusters") {
+  if (!inherits(cd4.obj, "Seurat")) stop("cd4.obj must be a Seurat object.")
+  if (!(cluster.col %in% colnames(cd4.obj@meta.data))) {
+    stop(sprintf("Column '%s' not found in cd4.obj@meta.data.", cluster.col))
   }
 
   markers <- c(
@@ -186,39 +201,40 @@ annotate_cd4_aim_subclusters <- function(cd4_obj, cluster_col = "seurat_clusters
     "GZMB", "NKG7", "MKI67", "HSPA1A"
   )
 
-  cl_vec <- as.character(cd4_obj@meta.data[[cluster_col]])
-  avg_mat <- compute_cluster_average_expm1(cd4_obj, markers, cl_vec, assay = "RNA")
-  cl_counts <- table(factor(cl_vec, levels = colnames(avg_mat)))
+  cl.vec <- as.character(cd4.obj@meta.data[[cluster.col]])
+  avg.mat <- compute.cluster.average.expm1(cd4.obj, markers, cl.vec, assay = "RNA")
+  cl.counts <- table(factor(cl.vec, levels = colnames(avg.mat)))
 
-  raw_counts <- SeuratObject::LayerData(cd4_obj[["RNA"]], layer = "counts")
-  get_raw <- function(g) {
-    if (g %in% rownames(raw_counts)) as.numeric(raw_counts[g, ]) else rep(0, ncol(raw_counts))
+  raw.counts <- SeuratObject::LayerData(cd4.obj[["RNA"]], layer = "counts")
+  get.raw <- function(g) {
+    if (g %in% rownames(raw.counts)) as.numeric(raw.counts[g, ]) else rep(0, ncol(raw.counts))
   }
-  pct_by_cluster <- function(raw_vec) {
-    tapply(raw_vec > 0, factor(cl_vec, levels = colnames(avg_mat)), mean)
+  pct.by.cluster <- function(raw.vec) {
+    tapply(raw.vec > 0, factor(cl.vec, levels = colnames(avg.mat)), mean)
   }
-  pct_mki67 <- as.numeric(pct_by_cluster(get_raw("MKI67")))
-  pct_foxp3 <- as.numeric(pct_by_cluster(get_raw("FOXP3")))
+  pct.mki67 <- as.numeric(pct.by.cluster(get.raw("MKI67")))
+  pct.foxp3 <- as.numeric(pct.by.cluster(get.raw("FOXP3")))
 
-  cl_tbl <- as_tibble(t(avg_mat), rownames = "cluster") %>%
-    mutate(
-      n_cells   = as.integer(cl_counts[cluster]),
-      pct_MKI67 = pct_mki67,
-      pct_FOXP3 = pct_foxp3,
-      cd4_compartment = case_when(
-        MKI67 >= 3.0 & pct_MKI67 >= 0.25 ~ "Proliferating_CD4",
-        FOXP3 >= 2.5 & pct_FOXP3 >= 0.20 & TNFRSF4 >= 3.0 ~ "AIM_OX40_Treg",
-        FOXP3 >= 2.5 & pct_FOXP3 >= 0.20 ~ "Resting_Treg",
-        TNFRSF4 >= 5.0 & (TNFRSF9 >= 0.8 | IL2 >= 1.0 | (TNF >= 2.5 & CD40LG >= 1.5) | MIR155HG >= 3.0) ~ "AIM_Polyfunctional_Th",
-        TNFRSF4 >= 3.0 ~ "AIM_OX40_Activated_Th",
-        TNFRSF4 >= 1.0 ~ "Early_Activated_CD4",
-        (CCR7 >= 1.2 | SELL >= 1.5 | TCF7 >= 1.5) ~ "Naive_TCM_CD4",
-        TRUE ~ "Resting_Effector_Memory_CD4"
-      ),
-      cd4_cluster_label = paste0("C", cluster, "_", cd4_compartment)
-    )
+  cl.dt <- as.data.table(t(avg.mat), keep.rownames = "cluster")
+  cl.dt[, `:=`(
+    n.cells   = as.integer(cl.counts[cluster]),
+    pct.mki67 = pct.mki67,
+    pct.foxp3 = pct.foxp3
+  )]
+  # Rule order matters: separate FOXP3+ Tregs from conventional FOXP3- AIM helpers
+  cl.dt[, cd4.compartment := fcase(
+    MKI67 >= 3.0 & pct.mki67 >= 0.25,                                                              "Proliferating_CD4",
+    FOXP3 >= 2.5 & pct.foxp3 >= 0.20 & TNFRSF4 >= 3.0,                                             "AIM_OX40_Treg",
+    FOXP3 >= 2.5 & pct.foxp3 >= 0.20,                                                              "Resting_Treg",
+    TNFRSF4 >= 5.0 & (TNFRSF9 >= 0.8 | IL2 >= 1.0 | (TNF >= 2.5 & CD40LG >= 1.5) | MIR155HG >= 3.0), "AIM_Polyfunctional_Th",
+    TNFRSF4 >= 3.0,                                                                                "AIM_OX40_Activated_Th",
+    TNFRSF4 >= 1.0,                                                                                "Early_Activated_CD4",
+    CCR7 >= 1.2 | SELL >= 1.5 | TCF7 >= 1.5,                                                       "Naive_TCM_CD4",
+    default =                                                                                      "Resting_Effector_Memory_CD4"
+  )]
+  cl.dt[, cd4.cluster.label := paste0("C", cluster, "_", cd4.compartment)]
 
-  comp_levels <- c(
+  comp.levels <- c(
     "AIM_Polyfunctional_Th",
     "AIM_OX40_Activated_Th",
     "AIM_OX40_Treg",
@@ -229,782 +245,831 @@ annotate_cd4_aim_subclusters <- function(cd4_obj, cluster_col = "seurat_clusters
     "Naive_TCM_CD4"
   )
 
-  comp_map  <- stats::setNames(cl_tbl$cd4_compartment, cl_tbl$cluster)
-  label_map <- stats::setNames(cl_tbl$cd4_cluster_label, cl_tbl$cluster)
+  comp.map  <- stats::setNames(cl.dt$cd4.compartment, cl.dt$cluster)
+  label.map <- stats::setNames(cl.dt$cd4.cluster.label, cl.dt$cluster)
 
-  cell_comp  <- factor(unname(comp_map[cl_vec]), levels = comp_levels)
-  cell_label <- unname(label_map[cl_vec])
+  cell.comp  <- factor(unname(comp.map[cl.vec]), levels = comp.levels)
+  cell.label <- unname(label.map[cl.vec])
 
   # Cluster-free cell-level transcript AIM gate for sensitivity check
-  raw_counts <- SeuratObject::LayerData(cd4_obj[["RNA"]], layer = "counts")
-  get_raw <- function(g) {
-    if (g %in% rownames(raw_counts)) as.numeric(raw_counts[g, ]) else rep(0, ncol(raw_counts))
-  }
-  c_ox40   <- get_raw("TNFRSF4")
-  c_cd40lg <- get_raw("CD40LG")
-  c_41bb   <- get_raw("TNFRSF9")
-  c_cd69   <- get_raw("CD69")
-  c_tnf    <- get_raw("TNF")
-  c_il2    <- get_raw("IL2")
-  c_ifng   <- get_raw("IFNG")
-  c_foxp3  <- get_raw("FOXP3")
+  c.ox40   <- get.raw("TNFRSF4")
+  c.cd40lg <- get.raw("CD40LG")
+  c.41bb   <- get.raw("TNFRSF9")
+  c.cd69   <- get.raw("CD69")
+  c.tnf    <- get.raw("TNF")
+  c.il2    <- get.raw("IL2")
+  c.ifng   <- get.raw("IFNG")
+  c.foxp3  <- get.raw("FOXP3")
 
-  cell_flags <- tibble(
-    cell_barcode            = colnames(cd4_obj),
-    cd4_compartment         = cell_comp,
-    cd4_cluster_label       = cell_label,
-    is_aim_th               = as.character(cell_comp) %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th"),
-    is_polyfunc_aim         = as.character(cell_comp) == "AIM_Polyfunctional_Th",
-    is_ox40_treg            = as.character(cell_comp) == "AIM_OX40_Treg",
-    is_any_ox40_cluster     = as.character(cell_comp) %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th", "AIM_OX40_Treg"),
-    is_cell_aim_surface_rna = (c_ox40 > 0) & ((c_cd40lg + c_41bb + c_cd69 + c_tnf + c_il2 + c_ifng) > 0) & (c_foxp3 == 0)
+  cell.annotations.dt <- data.table(
+    cell.barcode            = colnames(cd4.obj),
+    cd4.compartment         = cell.comp,
+    cd4.cluster.label       = cell.label,
+    is.aim.th               = as.character(cell.comp) %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th"),
+    is.polyfunc.aim         = as.character(cell.comp) == "AIM_Polyfunctional_Th",
+    is.ox40.treg            = as.character(cell.comp) == "AIM_OX40_Treg",
+    is.any.ox40.cluster     = as.character(cell.comp) %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th", "AIM_OX40_Treg"),
+    is.cell.aim.surface.rna = (c.ox40 > 0) & ((c.cd40lg + c.41bb + c.cd69 + c.tnf + c.il2 + c.ifng) > 0) & (c.foxp3 == 0)
   )
 
   list(
-    cluster_summary = cl_tbl,
-    cell_annotations = cell_flags
+    cluster.summary.dt  = cl.dt,
+    cell.annotations.dt = cell.annotations.dt
   )
 }
 
-#' Compute complete zero-filled donor x subset percentages, AIM Th : OX40 Treg ratio,
-#' and donor-level non-parametric responder & age associations.
-compute_donor_subset_frequencies <- function(
-    meta_df,
-    donor_col  = "participant_id",
-    subset_col = "cd4_compartment"
+# ------------------------------------------------------------------------------
+# Compute complete zero-filled donor x subset percentages using data.table::CJ(),
+# donor AIM Th : OX40 Treg ratio, and non-parametric responder/age tests.
+# Boundary columns expected in meta.df (from 05a checkpoint schema):
+#   Study.arm, hbsab_over100, elisa_final, Age, Sex (optional: BMI, sample_visit)
+# ------------------------------------------------------------------------------
+compute.donor.subset.frequencies <- function(
+    meta.df,
+    donor.col  = "participant_id",
+    subset.col = "cd4_compartment"
 ) {
-  req <- c(donor_col, subset_col, "Study.arm", "hbsab_over100", "elisa_final", "Age", "Sex")
-  if (!is.data.frame(meta_df) || !all(req %in% colnames(meta_df))) {
-    stop(sprintf("meta_df missing required columns: %s", paste(setdiff(req, colnames(meta_df)), collapse = ", ")))
+  req <- c(donor.col, subset.col, "Study.arm", "hbsab_over100", "elisa_final", "Age", "Sex")
+  if (!is.data.frame(meta.df) || !all(req %in% colnames(meta.df))) {
+    stop(sprintf("meta.df missing required columns: %s", paste(setdiff(req, colnames(meta.df)), collapse = ", ")))
   }
-  if (nrow(meta_df) == 0L) stop("meta_df must have at least 1 row.")
+  if (nrow(meta.df) == 0L) stop("meta.df must have at least 1 row.")
 
-  df <- meta_df %>%
-    mutate(
-      .donor  = as.character(.data[[donor_col]]),
-      .subset = as.character(.data[[subset_col]])
-    )
+  dt <- as.data.table(meta.df)
+  dt[, `:=`(
+    .donor  = as.character(dt[[donor.col]]),
+    .subset = as.character(dt[[subset.col]])
+  )]
 
-  subset_levels <- if (is.factor(meta_df[[subset_col]])) {
-    # Keep only levels actually observed (or all if desired; keeping observed avoids 0-variance empty tests)
-    intersect(levels(meta_df[[subset_col]]), unique(df$.subset))
+  subset.levels <- if (is.factor(meta.df[[subset.col]])) {
+    intersect(levels(meta.df[[subset.col]]), unique(dt$.subset))
   } else {
-    sort(unique(df$.subset))
+    sort(unique(dt$.subset))
   }
 
-  donor_info <- df %>%
-    group_by(.donor) %>%
-    summarise(
-      total_cd4     = n(),
-      n_aim_th      = if ("is_aim_th" %in% colnames(df)) sum(is_aim_th, na.rm = TRUE) else NA_integer_,
-      n_ox40_treg   = if ("is_ox40_treg" %in% colnames(df)) sum(is_ox40_treg, na.rm = TRUE) else NA_integer_,
-      Study.arm     = factor(as.character(dplyr::first(Study.arm)), levels = .STUDY_ARM_LEVELS_05B),
-      hbsab_over100 = factor(as.character(dplyr::first(hbsab_over100)), levels = c("Over100", "Under100")),
-      elisa_final   = as.numeric(dplyr::first(elisa_final)),
-      Age           = as.numeric(dplyr::first(Age)),
-      Sex           = as.character(dplyr::first(Sex)),
-      BMI           = if ("BMI" %in% colnames(df)) as.numeric(dplyr::first(BMI)) else NA_real_,
-      sample_visit  = if ("sample_visit" %in% colnames(df)) as.character(dplyr::first(sample_visit)) else NA_character_,
-      .groups       = "drop"
-    ) %>%
-    mutate(
-      log10_elisa_final        = log10(pmax(elisa_final, 0.1)),
-      pct_aim_th_total         = ifelse(!is.na(n_aim_th), 100 * n_aim_th / total_cd4, NA_real_),
-      pct_ox40_treg_total      = ifelse(!is.na(n_ox40_treg), 100 * n_ox40_treg / total_cd4, NA_real_),
-      aim_th_to_ox40_treg_ratio = ifelse(!is.na(n_aim_th) & !is.na(n_ox40_treg), (n_aim_th + 1) / (n_ox40_treg + 1), NA_real_)
-    )
+  has.aim.col  <- "is_aim_th" %in% names(dt)
+  has.treg.col <- "is_ox40_treg" %in% names(dt)
+  has.bmi.col  <- "BMI" %in% names(dt)
+  has.vis.col  <- "sample_visit" %in% names(dt)
 
-  counts_long <- df %>%
-    count(.donor, .subset, name = "n_cells")
+  donor.info.dt <- dt[, .(
+    total.cd4    = .N,
+    n.aim.th     = if (has.aim.col) sum(is_aim_th, na.rm = TRUE) else NA_integer_,
+    n.ox40.treg  = if (has.treg.col) sum(is_ox40_treg, na.rm = TRUE) else NA_integer_,
+    study.arm    = factor(as.character(Study.arm[1L]), levels = study.arm.levels.05b),
+    hbsab.over100 = factor(as.character(hbsab_over100[1L]), levels = c("Over100", "Under100")),
+    elisa.final  = as.numeric(elisa_final[1L]),
+    age          = as.numeric(Age[1L]),
+    sex          = as.character(Sex[1L]),
+    bmi          = if (has.bmi.col) as.numeric(BMI[1L]) else NA_real_,
+    sample.visit = if (has.vis.col) as.character(sample_visit[1L]) else NA_character_
+  ), by = .donor]
 
-  grid_df <- tidyr::expand_grid(.donor = donor_info$.donor, .subset = subset_levels) %>%
-    left_join(counts_long, by = c(".donor", ".subset")) %>%
-    mutate(n_cells = coalesce(n_cells, 0L)) %>%
-    left_join(donor_info, by = ".donor") %>%
-    mutate(
-      pct_of_cd4 = 100 * n_cells / total_cd4,
-      subset     = factor(.subset, levels = subset_levels)
-    )
-  grid_df[[donor_col]] <- grid_df$.donor
-  grid_df <- grid_df %>% select(-c(.donor, .subset))
+  setorder(donor.info.dt, .donor)
+  donor.info.dt[, `:=`(
+    log10.elisa.final         = log10(pmax(elisa.final, 0.1)),
+    pct.aim.th.total          = ifelse(!is.na(n.aim.th), 100 * n.aim.th / total.cd4, NA_real_),
+    pct.ox40.treg.total       = ifelse(!is.na(n.ox40.treg), 100 * n.ox40.treg / total.cd4, NA_real_),
+    aim.th.to.ox40.treg.ratio = ifelse(!is.na(n.aim.th) & !is.na(n.ox40.treg), (n.aim.th + 1) / (n.ox40.treg + 1), NA_real_)
+  )]
 
-  # Helper to compute Wilcoxon (Over100 vs Under100) + Spearman (titer & age) per subset
-  run_stats <- function(sub_grid, scope_label) {
-    lapply(subset_levels, function(sb) {
-      d <- sub_grid %>% filter(as.character(subset) == sb)
-      g_over  <- d$pct_of_cd4[d$hbsab_over100 == "Over100" & !is.na(d$hbsab_over100)]
-      g_under <- d$pct_of_cd4[d$hbsab_over100 == "Under100" & !is.na(d$hbsab_over100)]
+  counts.long.dt <- dt[, .(n.cells = .N), by = .(.donor, .subset)]
 
-      w_p <- if (length(g_over) >= 2L && length(g_under) >= 2L) {
-        suppressWarnings(stats::wilcox.test(g_over, g_under, exact = FALSE)$p.value)
+  # Complete zero-filled donor x subset grid via CJ()
+  grid.dt <- CJ(.donor = donor.info.dt$.donor, .subset = subset.levels, sorted = FALSE)
+  grid.dt <- merge(grid.dt, counts.long.dt, by = c(".donor", ".subset"), all.x = TRUE, sort = FALSE)
+  grid.dt[, n.cells := fcoalesce(n.cells, 0L)]
+  grid.dt <- merge(grid.dt, donor.info.dt, by = ".donor", all.x = TRUE, sort = FALSE)
+  grid.dt[, `:=`(
+    pct.of.cd4 = 100 * n.cells / total.cd4,
+    subset     = factor(.subset, levels = subset.levels)
+  )]
+  setnames(grid.dt, ".donor", donor.col)
+  grid.dt[, .subset := NULL]
+
+  # Helper for Wilcoxon (Over100 vs Under100) and Spearman (titer & age) tests
+  run.stats <- function(sub.grid.dt, scope.label) {
+    out.list <- lapply(subset.levels, function(sb) {
+      d <- sub.grid.dt[as.character(subset) == sb]
+      g.over  <- d[hbsab.over100 == "Over100" & !is.na(hbsab.over100), pct.of.cd4]
+      g.under <- d[hbsab.over100 == "Under100" & !is.na(hbsab.over100), pct.of.cd4]
+
+      w.p <- if (length(g.over) >= 2L && length(g.under) >= 2L) {
+        suppressWarnings(stats::wilcox.test(g.over, g.under, exact = FALSE)$p.value)
       } else {
         NA_real_
       }
 
-      sp_elisa <- if (sum(!is.na(d$log10_elisa_final)) >= 4L && stats::sd(d$pct_of_cd4) > 0) {
-        suppressWarnings(stats::cor.test(d$pct_of_cd4, d$log10_elisa_final, method = "spearman", exact = FALSE))
+      sp.elisa <- if (sum(!is.na(d$log10.elisa.final)) >= 4L && stats::sd(d$pct.of.cd4) > 0) {
+        suppressWarnings(stats::cor.test(d$pct.of.cd4, d$log10.elisa.final, method = "spearman", exact = FALSE))
       } else {
         NULL
       }
-      sp_age <- if (sum(!is.na(d$Age)) >= 4L && stats::sd(d$pct_of_cd4) > 0) {
-        suppressWarnings(stats::cor.test(d$pct_of_cd4, d$Age, method = "spearman", exact = FALSE))
+      sp.age <- if (sum(!is.na(d$age)) >= 4L && stats::sd(d$pct.of.cd4) > 0) {
+        suppressWarnings(stats::cor.test(d$pct.of.cd4, d$age, method = "spearman", exact = FALSE))
       } else {
         NULL
       }
 
-      tibble(
-        scope              = scope_label,
-        subset             = sb,
-        n_donors           = nrow(d),
-        n_over100          = length(g_over),
-        n_under100         = length(g_under),
-        median_pct_over100 = if (length(g_over) > 0L) round(stats::median(g_over), 2) else NA_real_,
-        median_pct_under100 = if (length(g_under) > 0L) round(stats::median(g_under), 2) else NA_real_,
-        wilcox_p           = w_p,
-        spearman_rho_titer = if (!is.null(sp_elisa)) round(unname(sp_elisa$estimate), 3) else NA_real_,
-        spearman_p_titer   = if (!is.null(sp_elisa)) sp_elisa$p.value else NA_real_,
-        spearman_rho_age   = if (!is.null(sp_age)) round(unname(sp_age$estimate), 3) else NA_real_,
-        spearman_p_age     = if (!is.null(sp_age)) sp_age$p.value else NA_real_
+      data.table(
+        scope               = scope.label,
+        subset              = sb,
+        n.donors            = nrow(d),
+        n.over100           = length(g.over),
+        n.under100          = length(g.under),
+        median.pct.over100  = if (length(g.over) > 0L) round(stats::median(g.over), 2) else NA_real_,
+        median.pct.under100 = if (length(g.under) > 0L) round(stats::median(g.under), 2) else NA_real_,
+        wilcox.p            = w.p,
+        spearman.rho.titer  = if (!is.null(sp.elisa)) round(unname(sp.elisa$estimate), 3) else NA_real_,
+        spearman.p.titer    = if (!is.null(sp.elisa)) sp.elisa$p.value else NA_real_,
+        spearman.rho.age    = if (!is.null(sp.age)) round(unname(sp.age$estimate), 3) else NA_real_,
+        spearman.p.age      = if (!is.null(sp.age)) sp.age$p.value else NA_real_
       )
-    }) %>%
-      bind_rows() %>%
-      mutate(
-        wilcox_padj         = stats::p.adjust(wilcox_p, method = "BH"),
-        spearman_padj_titer = stats::p.adjust(spearman_p_titer, method = "BH"),
-        spearman_padj_age   = stats::p.adjust(spearman_p_age, method = "BH")
-      )
+    })
+    res.dt <- rbindlist(out.list)
+    res.dt[, `:=`(
+      wilcox.padj         = stats::p.adjust(wilcox.p, method = "BH"),
+      spearman.padj.titer = stats::p.adjust(spearman.p.titer, method = "BH"),
+      spearman.padj.age   = stats::p.adjust(spearman.p.age, method = "BH")
+    )]
+    res.dt
   }
 
-  stats_all <- run_stats(grid_df, "All_Donors")
-  naive_grid <- grid_df %>% filter(as.character(Study.arm) == "HBVnaive-Alum")
-  stats_naive <- if (nrow(naive_grid) > 0L) run_stats(naive_grid, "HBVnaive_Alum_v3w1") else tibble()
+  stats.all.dt <- run.stats(grid.dt, "All_Donors")
+  naive.grid.dt <- grid.dt[as.character(study.arm) == "HBVnaive-Alum"]
+  stats.naive.dt <- if (nrow(naive.grid.dt) > 0L) run.stats(naive.grid.dt, "HBVnaive_Alum_v3w1") else data.table()
 
-  donor_summary <- donor_info
-  donor_summary[[donor_col]] <- donor_summary$.donor
-  donor_summary$.donor <- NULL
+  setnames(donor.info.dt, ".donor", donor.col)
 
   list(
-    donor_subset_grid = grid_df,
-    donor_summary     = donor_summary,
-    stats_summary     = bind_rows(stats_naive, stats_all)
+    donor.subset.grid.dt = grid.dt,
+    donor.summary.dt     = donor.info.dt,
+    stats.summary.dt     = rbindlist(list(stats.naive.dt, stats.all.dt), use.names = TRUE, fill = TRUE)
   )
 }
 
-#' Aggregate raw integer RNA counts strictly by donor via sparse matrix multiplication
-#' (avoids Seurat AggregateExpression's "g"-prefix / hyphen-to-underscore mangling).
-build_donor_pseudobulk <- function(
-    seurat_obj,
-    cells_keep           = colnames(seurat_obj),
-    donor_col            = "participant_id",
-    min_cells_per_donor  = 10L,
-    min_gene_count       = 10L,
-    min_donors_expressed = 3L
+# ------------------------------------------------------------------------------
+# Aggregate raw integer RNA counts strictly by donor via sparse matrix algebra
+# (avoids Seurat AggregateExpression's "g"-prefix / hyphen-to-underscore mangling).
+# Returned donor.meta is a data.frame with rownames matching colnames(counts.filtered)
+# because DESeq2::DESeqDataSetFromMatrix() requires exact colData rownames.
+# ------------------------------------------------------------------------------
+build.donor.pseudobulk <- function(
+    seurat.obj,
+    cells.keep           = colnames(seurat.obj),
+    donor.col            = "participant_id",
+    min.cells.per.donor  = 10L,
+    min.gene.count       = 10L,
+    min.donors.expressed = 3L
 ) {
-  if (!inherits(seurat_obj, "Seurat") || !("RNA" %in% SeuratObject::Assays(seurat_obj))) {
-    stop("seurat_obj must be a Seurat object containing an 'RNA' assay.")
+  if (!inherits(seurat.obj, "Seurat") || !("RNA" %in% SeuratObject::Assays(seurat.obj))) {
+    stop("seurat.obj must be a Seurat object containing an 'RNA' assay.")
   }
-  if (!(donor_col %in% colnames(seurat_obj@meta.data))) {
-    stop(sprintf("Column '%s' not found in seurat_obj@meta.data.", donor_col))
+  if (!(donor.col %in% colnames(seurat.obj@meta.data))) {
+    stop(sprintf("Column '%s' not found in seurat.obj@meta.data.", donor.col))
   }
-  cells_keep <- intersect(as.character(cells_keep), colnames(seurat_obj))
-  if (length(cells_keep) == 0L) {
-    stop("No valid cells in cells_keep.")
-  }
-
-  md_sub <- seurat_obj@meta.data[cells_keep, , drop = FALSE]
-  donor_vec <- as.character(md_sub[[donor_col]])
-  if (anyNA(donor_vec) || any(!nzchar(donor_vec))) {
-    stop("NA or empty donor IDs encountered in cells_keep.")
+  cells.keep <- intersect(as.character(cells.keep), colnames(seurat.obj))
+  if (length(cells.keep) == 0L) {
+    stop("No valid cells in cells.keep.")
   }
 
-  donor_counts <- table(donor_vec)
-  eligible_donors <- sort(names(donor_counts)[donor_counts >= min_cells_per_donor])
-  if (length(eligible_donors) < 3L) {
+  md.sub <- seurat.obj@meta.data[cells.keep, , drop = FALSE]
+  donor.vec <- as.character(md.sub[[donor.col]])
+  if (anyNA(donor.vec) || any(!nzchar(donor.vec))) {
+    stop("NA or empty donor IDs encountered in cells.keep.")
+  }
+
+  donor.counts <- table(donor.vec)
+  eligible.donors <- sort(names(donor.counts)[donor.counts >= min.cells.per.donor])
+  if (length(eligible.donors) < 3L) {
     stop(sprintf(
-      "Fewer than 3 donors meet min_cells_per_donor >= %d (found %d).",
-      min_cells_per_donor, length(eligible_donors)
+      "Fewer than 3 donors meet min.cells.per.donor >= %d (found %d).",
+      min.cells.per.donor, length(eligible.donors)
     ))
   }
 
-  keep_idx <- which(donor_vec %in% eligible_donors)
-  final_cells <- cells_keep[keep_idx]
-  md_elig <- md_sub[keep_idx, , drop = FALSE]
-  d_fac <- factor(as.character(md_elig[[donor_col]]), levels = eligible_donors)
+  keep.idx <- which(donor.vec %in% eligible.donors)
+  final.cells <- cells.keep[keep.idx]
+  md.elig.dt <- as.data.table(md.sub[keep.idx, , drop = FALSE])
+  md.elig.dt[, .donor := as.character(md.elig.dt[[donor.col]])]
+  d.fac <- factor(md.elig.dt$.donor, levels = eligible.donors)
 
-  raw_counts <- SeuratObject::LayerData(seurat_obj[["RNA"]], layer = "counts")[, final_cells, drop = FALSE]
+  raw.counts <- SeuratObject::LayerData(seurat.obj[["RNA"]], layer = "counts")[, final.cells, drop = FALSE]
   ind <- Matrix::sparseMatrix(
-    i = seq_len(length(final_cells)),
-    j = as.integer(d_fac),
+    i = seq_len(length(final.cells)),
+    j = as.integer(d.fac),
     x = 1L,
-    dims = c(length(final_cells), length(eligible_donors)),
-    dimnames = list(final_cells, eligible_donors)
+    dims = c(length(final.cells), length(eligible.donors)),
+    dimnames = list(final.cells, eligible.donors)
   )
-  pb_raw <- as.matrix(raw_counts %*% ind)
-  storage.mode(pb_raw) <- "integer"
+  pb.raw <- as.matrix(raw.counts %*% ind)
+  storage.mode(pb.raw) <- "integer"
 
-  # Filter low-count genes
-  keep_genes <- rowSums(pb_raw >= min_gene_count) >= min(min_donors_expressed, ncol(pb_raw))
-  if (sum(keep_genes) < 5L) {
+  # Filter lowly expressed genes across donors
+  keep.genes <- rowSums(pb.raw >= min.gene.count) >= min(min.donors.expressed, ncol(pb.raw))
+  if (sum(keep.genes) < 5L) {
     stop("Fewer than 5 genes passed pseudobulk expression filtering.")
   }
-  pb_filt <- pb_raw[keep_genes, , drop = FALSE]
+  pb.filt <- pb.raw[keep.genes, , drop = FALSE]
 
-  # Build 1-row-per-donor aligned metadata
-  donor_meta <- md_elig %>%
-    mutate(.donor = as.character(.data[[donor_col]])) %>%
-    group_by(.donor) %>%
-    summarise(
-      n_cells_pb       = n(),
-      prop_pilot_cells = if ("orig.ident" %in% colnames(md_elig)) mean(orig.ident %in% c("FACS", "MACS")) else 0,
-      has_pilot_lane   = factor(ifelse(prop_pilot_cells > 0, "yes", "no"), levels = c("no", "yes")),
-      Study.arm        = factor(as.character(dplyr::first(Study.arm)), levels = .STUDY_ARM_LEVELS_05B),
-      # Reference level = Under100 so Over100 vs Under100 has positive LFC in Over100
-      hbsab_over100    = factor(as.character(dplyr::first(hbsab_over100)), levels = c("Under100", "Over100")),
-      elisa_final      = as.numeric(dplyr::first(elisa_final)),
-      Age              = as.numeric(dplyr::first(Age)),
-      Sex              = factor(as.character(dplyr::first(Sex))),
-      BMI              = if ("BMI" %in% colnames(md_elig)) as.numeric(dplyr::first(BMI)) else NA_real_,
-      sample_visit     = if ("sample_visit" %in% colnames(md_elig)) as.character(dplyr::first(sample_visit)) else NA_character_,
-      .groups          = "drop"
-    ) %>%
-    mutate(
-      log10_elisa_final = log10(pmax(elisa_final, 0.1)),
-      Age_decade        = (Age - mean(Age, na.rm = TRUE)) / 10
-    ) %>%
-    as.data.frame()
+  # Build 1-row-per-donor metadata aligned strictly to colnames(pb.filt)
+  has.orig <- "orig.ident" %in% names(md.elig.dt)
+  has.bmi  <- "BMI" %in% names(md.elig.dt)
+  has.vis  <- "sample_visit" %in% names(md.elig.dt)
 
-  rownames(donor_meta) <- donor_meta$.donor
-  donor_meta[[donor_col]] <- donor_meta$.donor
-  donor_meta$.donor <- NULL
-  donor_meta <- donor_meta[colnames(pb_filt), , drop = FALSE]
-  stopifnot(identical(rownames(donor_meta), colnames(pb_filt)))
+  dm.dt <- md.elig.dt[, .(
+    n.cells.pb       = .N,
+    prop.pilot.cells = if (has.orig) mean(orig.ident %in% c("FACS", "MACS")) else 0,
+    Study.arm        = factor(as.character(Study.arm[1L]), levels = study.arm.levels.05b),
+    # Reference level = Under100 so Over100 vs Under100 yields positive LFC in Over100
+    hbsab_over100    = factor(as.character(hbsab_over100[1L]), levels = c("Under100", "Over100")),
+    elisa.final      = as.numeric(elisa_final[1L]),
+    Age              = as.numeric(Age[1L]),
+    Sex              = factor(as.character(Sex[1L])),
+    BMI              = if (has.bmi) as.numeric(BMI[1L]) else NA_real_,
+    sample.visit     = if (has.vis) as.character(sample_visit[1L]) else NA_character_
+  ), by = .donor]
+
+  dm.dt[, `:=`(
+    has.pilot.lane    = factor(ifelse(prop.pilot.cells > 0, "yes", "no"), levels = c("no", "yes")),
+    log10.elisa.final = log10(pmax(elisa.final, 0.1)),
+    age.decade        = (Age - mean(Age, na.rm = TRUE)) / 10
+  )]
+
+  # Convert to data.frame with exact rownames for DESeq2 colData boundary
+  donor.meta <- as.data.frame(dm.dt)
+  rownames(donor.meta) <- donor.meta$.donor
+  donor.meta[[donor.col]] <- donor.meta$.donor
+  donor.meta$.donor <- NULL
+  donor.meta <- donor.meta[colnames(pb.filt), , drop = FALSE]
+  stopifnot(identical(rownames(donor.meta), colnames(pb.filt)))
 
   list(
-    counts_filtered = pb_filt,
-    counts_unfiltered = pb_raw,
-    donor_meta      = donor_meta,
-    dropped_donors  = setdiff(names(donor_counts), eligible_donors)
+    counts.filtered   = pb.filt,
+    counts.unfiltered = pb.raw,
+    donor.meta        = donor.meta,
+    dropped.donors    = setdiff(names(donor.counts), eligible.donors)
   )
 }
 
-#' Run donor-level DESeq2 differential expression and extract VST donor matrix.
-run_pseudobulk_deseq2 <- function(
-    pb_counts,
-    donor_meta,
-    design_formula,
-    contrast_spec  = NULL,
-    coef_name      = NULL,
-    contrast_label = "DESeq2_contrast"
+# ------------------------------------------------------------------------------
+# Run donor-level DESeq2 differential expression and extract VST matrix.
+# Preserves DESeq2 output columns verbatim (baseMean, log2FoldChange, lfcSE,
+# stat, pvalue, padj) at the package boundary.
+# ------------------------------------------------------------------------------
+run.pseudobulk.deseq2 <- function(
+    pb.counts,
+    donor.meta,
+    design.formula,
+    contrast.spec  = NULL,
+    coef.name      = NULL,
+    contrast.label = "DESeq2_contrast"
 ) {
-  if (!is.matrix(pb_counts) || ncol(pb_counts) < 3L) {
-    stop("pb_counts must be an integer matrix with >= 3 donor columns.")
+  if (!is.matrix(pb.counts) || ncol(pb.counts) < 3L) {
+    stop("pb.counts must be an integer matrix with >= 3 donor columns.")
   }
-  if (!is.data.frame(donor_meta) || !identical(rownames(donor_meta), colnames(pb_counts))) {
-    stop("rownames(donor_meta) must match colnames(pb_counts) in exact order.")
+  if (!is.data.frame(donor.meta) || !identical(rownames(donor.meta), colnames(pb.counts))) {
+    stop("rownames(donor.meta) must match colnames(pb.counts) in exact order.")
   }
-  if (is.null(contrast_spec) && is.null(coef_name)) {
-    stop("Provide either contrast_spec (character vector of length 3) or coef_name.")
+  if (is.null(contrast.spec) && is.null(coef.name)) {
+    stop("Provide either contrast.spec (character vector of length 3) or coef.name.")
   }
 
-  # Drop unused factor levels inside donor_meta for DESeq2 model matrix rank safety,
-  # while keeping a copy of full metadata
-  dm_fit <- donor_meta
-  for (cn in colnames(dm_fit)) {
-    if (is.factor(dm_fit[[cn]])) dm_fit[[cn]] <- droplevels(dm_fit[[cn]])
+  # Drop unused factor levels (e.g., empty HBVnaive-CpG) for model-matrix rank safety
+  dm.fit <- donor.meta
+  for (cn in colnames(dm.fit)) {
+    if (is.factor(dm.fit[[cn]])) dm.fit[[cn]] <- droplevels(dm.fit[[cn]])
   }
 
   dds <- DESeq2::DESeqDataSetFromMatrix(
-    countData = round(pb_counts),
-    colData   = dm_fit,
-    design    = design_formula
+    countData = round(pb.counts),
+    colData   = dm.fit,
+    design    = design.formula
   )
   dds <- suppressMessages(DESeq2::DESeq(dds, quiet = TRUE))
 
-  res <- if (!is.null(contrast_spec)) {
-    DESeq2::results(dds, contrast = contrast_spec)
+  res <- if (!is.null(contrast.spec)) {
+    DESeq2::results(dds, contrast = contrast.spec)
   } else {
-    if (!(coef_name %in% DESeq2::resultsNames(dds))) {
+    if (!(coef.name %in% DESeq2::resultsNames(dds))) {
       stop(sprintf(
-        "coef_name '%s' not found in resultsNames(dds): %s",
-        coef_name, paste(DESeq2::resultsNames(dds), collapse = ", ")
+        "coef.name '%s' not found in resultsNames(dds): %s",
+        coef.name, paste(DESeq2::resultsNames(dds), collapse = ", ")
       ))
     }
-    DESeq2::results(dds, name = coef_name)
+    DESeq2::results(dds, name = coef.name)
   }
 
-  de_tbl <- as.data.frame(res) %>%
-    rownames_to_column("gene") %>%
-    as_tibble() %>%
-    mutate(contrast = contrast_label) %>%
-    arrange(is.na(padj), padj, pvalue)
+  # Preserve exact DESeq2 column schema (baseMean, log2FoldChange, lfcSE, stat, pvalue, padj)
+  de.dt <- as.data.table(as.data.frame(res), keep.rownames = "gene")
+  de.dt[, contrast := contrast.label]
+  de.dt[, .na.padj := is.na(padj)]
+  setorder(de.dt, .na.padj, padj, pvalue)
+  de.dt[, .na.padj := NULL]
 
-  vst_obj <- if (nrow(dds) < 1000L) {
+  # DESeq2::vst() requires >= 1000 genes; fall back to varianceStabilizingTransformation on small synthetic sets
+  vst.obj <- if (nrow(dds) < 1000L) {
     DESeq2::varianceStabilizingTransformation(dds, blind = FALSE)
   } else {
     DESeq2::vst(dds, blind = FALSE)
   }
-  vst_mat <- SummarizedExperiment::assay(vst_obj)
+  vst.mat <- SummarizedExperiment::assay(vst.obj)
 
   list(
-    de_table = de_tbl,
-    vst_mat  = vst_mat,
-    dds      = dds
+    de.dt   = de.dt,
+    vst.mat = vst.mat,
+    dds     = dds
   )
 }
 
-#' Run fgsea pathway enrichment using donor-level DESeq2 Wald statistics (un-inflated).
-run_fgsea_pathways <- function(
-    de_tbl,
-    pathways_list,
-    min_size = 15L,
-    max_size = 500L,
+# ------------------------------------------------------------------------------
+# Run fgsea pathway enrichment using donor-level DESeq2 Wald statistics.
+# Uses setorder(clean.dt, -stat, gene) for deterministic tie-breaking matching
+# dplyr::arrange(desc(stat), gene). Preserves fgsea boundary columns:
+#   pathway, pval, padj, ES, NES, size.
+# ------------------------------------------------------------------------------
+run.fgsea.pathways <- function(
+    de.dt,
+    pathways.list,
+    min.size = 15L,
+    max.size = 500L,
     seed     = 42L
 ) {
-  if (!is.data.frame(de_tbl) || !all(c("gene", "stat") %in% colnames(de_tbl))) {
-    stop("de_tbl must contain 'gene' and 'stat' columns.")
+  if (!is.data.frame(de.dt) || !all(c("gene", "stat") %in% colnames(de.dt))) {
+    stop("de.dt must contain 'gene' and 'stat' columns.")
   }
-  if (!is.list(pathways_list) || length(pathways_list) == 0L) {
-    stop("pathways_list must be a non-empty named list of gene sets.")
-  }
-
-  clean_de <- de_tbl %>%
-    filter(!is.na(gene), nzchar(gene), !is.na(stat), is.finite(stat)) %>%
-    distinct(gene, .keep_all = TRUE) %>%
-    arrange(desc(stat), gene)
-
-  if (nrow(clean_de) < min_size) {
-    stop("Fewer ranked genes in de_tbl than min_size.")
+  if (!is.list(pathways.list) || length(pathways.list) == 0L) {
+    stop("pathways.list must be a non-empty named list of gene sets.")
   }
 
-  ranks <- stats::setNames(as.numeric(clean_de$stat), clean_de$gene)
+  clean.dt <- as.data.table(de.dt)[!is.na(gene) & nzchar(gene) & !is.na(stat) & is.finite(stat)]
+  clean.dt <- unique(clean.dt, by = "gene")
+  setorder(clean.dt, -stat, gene)
+
+  if (nrow(clean.dt) < min.size) {
+    stop("Fewer ranked genes in de.dt than min.size.")
+  }
+
+  ranks <- stats::setNames(as.numeric(clean.dt$stat), clean.dt$gene)
   set.seed(seed)
   fg <- suppressWarnings(fgsea::fgseaMultilevel(
-    pathways = pathways_list,
+    pathways = pathways.list,
     stats    = ranks,
-    minSize  = as.integer(min_size),
-    maxSize  = as.integer(max_size)
+    minSize  = as.integer(min.size),
+    maxSize  = as.integer(max.size)
   ))
 
   if (nrow(fg) == 0L) {
-    return(tibble(
+    return(data.table(
       pathway = character(0), pval = numeric(0), padj = numeric(0),
       ES = numeric(0), NES = numeric(0), size = integer(0),
-      leading_edge_top10 = character(0)
+      leading.edge.top10 = character(0)
     ))
   }
 
-  as_tibble(fg) %>%
-    mutate(
-      leading_edge_top10 = vapply(
-        leadingEdge,
-        function(g) paste(utils::head(g, 10L), collapse = ";"),
-        character(1)
-      )
-    ) %>%
-    select(pathway, pval, padj, ES, NES, size, leading_edge_top10) %>%
-    arrange(is.na(padj), padj, pval, desc(abs(NES)))
+  fg.dt <- as.data.table(fg)
+  fg.dt[, leading.edge.top10 := vapply(
+    leadingEdge,
+    function(g) paste(utils::head(g, 10L), collapse = ";"),
+    character(1)
+  )]
+  fg.dt <- fg.dt[, .(pathway, pval, padj, ES, NES, size, leading.edge.top10)]
+  fg.dt[, `:=`(.na.padj = is.na(padj), .neg.abs.nes = -abs(NES))]
+  setorder(fg.dt, .na.padj, padj, pval, .neg.abs.nes)
+  fg.dt[, c(".na.padj", ".neg.abs.nes") := NULL]
+  fg.dt
 }
 
-#' Compute donor-level standardized pathway activity scores on a VST matrix.
-score_donor_pathways <- function(vst_mat, donor_meta, pathways_list, min_genes = 5L) {
-  if (!is.matrix(vst_mat) || ncol(vst_mat) < 3L) {
-    stop("vst_mat must be a numeric matrix with >= 3 donor columns.")
+# ------------------------------------------------------------------------------
+# Compute donor-level standardized pathway activity z-scores on a VST matrix.
+# ------------------------------------------------------------------------------
+score.donor.pathways <- function(vst.mat, donor.meta, pathways.list, min.genes = 5L) {
+  if (!is.matrix(vst.mat) || ncol(vst.mat) < 3L) {
+    stop("vst.mat must be a numeric matrix with >= 3 donor columns.")
   }
-  if (!identical(rownames(donor_meta), colnames(vst_mat))) {
-    stop("rownames(donor_meta) must match colnames(vst_mat).")
+  if (!identical(rownames(donor.meta), colnames(vst.mat))) {
+    stop("rownames(donor.meta) must match colnames(vst.mat).")
   }
 
   # Row-standardize genes across donors (drop 0-variance genes safely)
-  row_sds <- apply(vst_mat, 1, stats::sd)
-  valid_g <- which(!is.na(row_sds) & row_sds > 1e-8)
-  z_mat <- t(scale(t(vst_mat[valid_g, , drop = FALSE])))
+  row.sds <- apply(vst.mat, 1, stats::sd)
+  valid.g <- which(!is.na(row.sds) & row.sds > 1e-8)
+  z.mat <- t(scale(t(vst.mat[valid.g, , drop = FALSE])))
 
-  kept_sets <- list()
-  for (nm in names(pathways_list)) {
-    gs <- intersect(unique(pathways_list[[nm]]), rownames(z_mat))
-    if (length(gs) >= min_genes) {
-      kept_sets[[nm]] <- colMeans(z_mat[gs, , drop = FALSE])
+  kept.sets <- list()
+  for (nm in names(pathways.list)) {
+    gs <- intersect(unique(pathways.list[[nm]]), rownames(z.mat))
+    if (length(gs) >= min.genes) {
+      kept.sets[[nm]] <- colMeans(z.mat[gs, , drop = FALSE])
     }
   }
-  if (length(kept_sets) == 0L) {
-    stop(sprintf("No pathways had >= %d expressed variable genes in vst_mat.", min_genes))
+  if (length(kept.sets) == 0L) {
+    stop(sprintf("No pathways had >= %d expressed variable genes in vst.mat.", min.genes))
   }
 
-  score_mat <- do.call(rbind, kept_sets)
-  colnames(score_mat) <- colnames(vst_mat)
+  score.mat <- do.call(rbind, kept.sets)
+  colnames(score.mat) <- colnames(vst.mat)
 
-  stats_tbl <- lapply(rownames(score_mat), function(pw) {
-    sc <- as.numeric(score_mat[pw, ])
-    g_over  <- sc[as.character(donor_meta$hbsab_over100) == "Over100"]
-    g_under <- sc[as.character(donor_meta$hbsab_over100) == "Under100"]
-    w_p <- if (length(g_over) >= 2L && length(g_under) >= 2L) {
-      suppressWarnings(stats::wilcox.test(g_over, g_under, exact = FALSE)$p.value)
+  stats.list <- lapply(rownames(score.mat), function(pw) {
+    sc <- as.numeric(score.mat[pw, ])
+    g.over  <- sc[as.character(donor.meta$hbsab_over100) == "Over100"]
+    g.under <- sc[as.character(donor.meta$hbsab_over100) == "Under100"]
+    w.p <- if (length(g.over) >= 2L && length(g.under) >= 2L) {
+      suppressWarnings(stats::wilcox.test(g.over, g.under, exact = FALSE)$p.value)
     } else {
       NA_real_
     }
-    sp_t <- if ("log10_elisa_final" %in% colnames(donor_meta) && sum(!is.na(donor_meta$log10_elisa_final)) >= 4L) {
-      suppressWarnings(stats::cor.test(sc, donor_meta$log10_elisa_final, method = "spearman", exact = FALSE))
+    sp.t <- if ("log10.elisa.final" %in% colnames(donor.meta) && sum(!is.na(donor.meta$log10.elisa.final)) >= 4L) {
+      suppressWarnings(stats::cor.test(sc, donor.meta$log10.elisa.final, method = "spearman", exact = FALSE))
     } else {
       NULL
     }
-    tibble(
-      pathway           = pw,
-      mean_z_over100    = if (length(g_over) > 0L) round(mean(g_over), 3) else NA_real_,
-      mean_z_under100   = if (length(g_under) > 0L) round(mean(g_under), 3) else NA_real_,
-      diff_over_vs_under = if (length(g_over) > 0L && length(g_under) > 0L) round(mean(g_over) - mean(g_under), 3) else NA_real_,
-      wilcox_p          = w_p,
-      spearman_rho_titer = if (!is.null(sp_t)) round(unname(sp_t$estimate), 3) else NA_real_,
-      spearman_p_titer  = if (!is.null(sp_t)) sp_t$p.value else NA_real_
+    data.table(
+      pathway            = pw,
+      mean.z.over100     = if (length(g.over) > 0L) round(mean(g.over), 3) else NA_real_,
+      mean.z.under100    = if (length(g.under) > 0L) round(mean(g.under), 3) else NA_real_,
+      diff.over.vs.under = if (length(g.over) > 0L && length(g.under) > 0L) round(mean(g.over) - mean(g.under), 3) else NA_real_,
+      wilcox.p           = w.p,
+      spearman.rho.titer = if (!is.null(sp.t)) round(unname(sp.t$estimate), 3) else NA_real_,
+      spearman.p.titer   = if (!is.null(sp.t)) sp.t$p.value else NA_real_
     )
-  }) %>%
-    bind_rows() %>%
-    mutate(
-      wilcox_padj         = stats::p.adjust(wilcox_p, method = "BH"),
-      spearman_padj_titer = stats::p.adjust(spearman_p_titer, method = "BH")
-    ) %>%
-    arrange(wilcox_p)
+  })
+  stats.dt <- rbindlist(stats.list)
+  stats.dt[, `:=`(
+    wilcox.padj         = stats::p.adjust(wilcox.p, method = "BH"),
+    spearman.padj.titer = stats::p.adjust(spearman.p.titer, method = "BH")
+  )]
+  setorder(stats.dt, wilcox.p)
 
   list(
-    score_matrix = score_mat,
-    stats_table  = stats_tbl
+    score.matrix = score.mat,
+    stats.dt     = stats.dt
   )
 }
 
-#' Extract all valid TCRbeta CDR3 amino-acid sequences in long (cell_id, trb_aa) format,
-#' expanding dual-beta ("CASSA;CASSB") cells cleanly.
-extract_trb_clonotypes_long <- function(ctaa_vec, cell_ids) {
-  if (length(ctaa_vec) != length(cell_ids)) {
-    stop("ctaa_vec and cell_ids must have identical length.")
+# ------------------------------------------------------------------------------
+# Extract all valid TCRbeta CDR3aa sequences in long (cell.id, trb.aa) format,
+# expanding dual-beta ("CASSA;CASSB") cells cleanly via data.table.
+# ------------------------------------------------------------------------------
+extract.trb.clonotypes.long <- function(ctaa.vec, cell.ids) {
+  if (length(ctaa.vec) != length(cell.ids)) {
+    stop("ctaa.vec and cell.ids must have identical length.")
   }
-  if (length(cell_ids) == 0L) {
-    return(tibble(cell_id = character(0), trb_aa = character(0)))
-  }
-
-  ct_chr <- trimws(as.character(ctaa_vec))
-  id_chr <- as.character(cell_ids)
-  has_us <- !is.na(ct_chr) & nzchar(ct_chr) & ct_chr != "NA" & grepl("_", ct_chr)
-  if (!any(has_us)) {
-    return(tibble(cell_id = character(0), trb_aa = character(0)))
+  if (length(cell.ids) == 0L) {
+    return(data.table(cell.id = character(0), trb.aa = character(0)))
   }
 
-  trb_part <- trimws(sub("^[^_]*_", "", ct_chr[has_us]))
-  keep <- !is.na(trb_part) & nzchar(trb_part) & trb_part != "NA"
+  ct.chr <- trimws(as.character(ctaa.vec))
+  id.chr <- as.character(cell.ids)
+  has.us <- !is.na(ct.chr) & nzchar(ct.chr) & ct.chr != "NA" & grepl("_", ct.chr)
+  if (!any(has.us)) {
+    return(data.table(cell.id = character(0), trb.aa = character(0)))
+  }
+
+  trb.part <- trimws(sub("^[^_]*_", "", ct.chr[has.us]))
+  keep <- !is.na(trb.part) & nzchar(trb.part) & trb.part != "NA"
   if (!any(keep)) {
-    return(tibble(cell_id = character(0), trb_aa = character(0)))
+    return(data.table(cell.id = character(0), trb.aa = character(0)))
   }
 
-  tibble(cell_id = id_chr[has_us][keep], trb_aa = trb_part[keep]) %>%
-    tidyr::separate_rows(trb_aa, sep = ";") %>%
-    mutate(trb_aa = toupper(trimws(trb_aa))) %>%
-    filter(!is.na(trb_aa), nzchar(trb_aa), trb_aa != "NA", grepl("^[ACDEFGHIKLMNPQRSTVWY]{5,35}$", trb_aa)) %>%
-    distinct(cell_id, trb_aa)
+  # Expand semicolon-delimited dual-TRB strings without tidyr::separate_rows()
+  pieces <- strsplit(trb.part[keep], ";", fixed = TRUE)
+  out.dt <- data.table(
+    cell.id = rep(id.chr[has.us][keep], lengths(pieces)),
+    trb.aa  = toupper(trimws(unlist(pieces, use.names = FALSE)))
+  )
+  out.dt <- out.dt[!is.na(trb.aa) & nzchar(trb.aa) & trb.aa != "NA" & grepl("^[ACDEFGHIKLMNPQRSTVWY]{5,35}$", trb.aa)]
+  unique(out.dt, by = c("cell.id", "trb.aa"))
 }
 
-#' Parse curated/calculated TCRbeta CDR3aa sequences from IEDB Hepatitis B export CSV,
-#' dropping the secondary header row ("CDR3 Curated") and non-AA strings.
-parse_iedb_hepb_trb <- function(iedb_df) {
-  if (!is.data.frame(iedb_df) || nrow(iedb_df) == 0L) {
-    stop("iedb_df must be a non-empty data.frame.")
+# ------------------------------------------------------------------------------
+# Parse curated/calculated TCRbeta CDR3aa sequences from IEDB Hepatitis B CSV,
+# dropping the secondary header row ("CDR3 Curated") and non-AA strings.
+# Boundary column names preserved from IEDB export.
+# ------------------------------------------------------------------------------
+parse.iedb.hepb.trb <- function(iedb.dt) {
+  if (!is.data.frame(iedb.dt) || nrow(iedb.dt) == 0L) {
+    stop("iedb.dt must be a non-empty data.frame/data.table.")
   }
-  cand_cols <- intersect(c("Chain.2.11", "Chain.2.12", "Chain 2...53", "Chain 2...54", "TRB", "CDR3b"), colnames(iedb_df))
-  if (length(cand_cols) == 0L) {
-    stop("No recognized TCRbeta CDR3 column found in iedb_df.")
+  cand.cols <- intersect(
+    c("Chain.2.11", "Chain.2.12", "Chain 2...53", "Chain 2...54", "TRB", "CDR3b"),
+    colnames(iedb.dt)
+  )
+  if (length(cand.cols) == 0L) {
+    stop("No recognized TCRbeta CDR3 column found in iedb.dt.")
   }
-  vals <- unlist(lapply(cand_cols, function(col) as.character(iedb_df[[col]])), use.names = FALSE)
+  vals <- unlist(lapply(cand.cols, function(col) as.character(iedb.dt[[col]])), use.names = FALSE)
   vals <- toupper(trimws(vals))
   vals <- vals[!is.na(vals) & nzchar(vals) & !(vals %in% c("CDR3 CURATED", "CDR3 CALCULATED", "NA", "NONE"))]
   vals <- vals[grepl("^[ACDEFGHIKLMNPQRSTVWY]{6,35}$", vals)]
   sort(unique(vals))
 }
 
-#' Extract raw post-CellRanger LN TCRbeta CDR3aa sequences filtered strictly to
-#' Souporcell genetic singlets across HBV1_LN, HBV2_LN, and HBV3_LN (100% independent
-#' of any pre-built intermediate .rds/.qs2 objects).
-extract_raw_ln_singlet_trb <- function(
-    raw_mat_dir,
-    raw_snp_dir,
-    ln_specs = tibble(
-      ln_lane   = c("HBV1_LN", "HBV2_LN", "HBV3_LN"),
-      vdj_file  = c(
+# ------------------------------------------------------------------------------
+# Extract raw post-CellRanger LN TCRbeta CDR3aa sequences filtered strictly to
+# Souporcell genetic singlets across HBV1_LN, HBV2_LN, and HBV3_LN.
+# Boundary columns preserved from CellRanger VDJ (productive, chain, barcode,
+# cdr3) and Souporcell clusters.tsv (barcode, status).
+# ------------------------------------------------------------------------------
+extract.raw.ln.singlet.trb <- function(
+    raw.mat.dir,
+    raw.snp.dir,
+    ln.specs.dt = data.table(
+      ln.lane   = c("HBV1_LN", "HBV2_LN", "HBV3_LN"),
+      vdj.file  = c(
         "HBV1_LN_vdj_t_filtered_contig_annotations.csv",
         "HBV2_LN_vdj_t_filtered_contig_annotations.csv",
         "HBV3_LN_vdj_t_filtered_contig_annotations.csv"
       ),
-      soup_file = c(
+      soup.file = c(
         "HBV1_LN_re_clusters.tsv",
         "HBV2_LN_clusters.tsv",
         "HBV3_LN_clusters.tsv"
       )
     )
 ) {
-  out <- lapply(seq_len(nrow(ln_specs)), function(i) {
-    ln   <- ln_specs$ln_lane[i]
-    vdj  <- utils::read.csv(file.path(raw_mat_dir, ln_specs$vdj_file[i]), stringsAsFactors = FALSE)
-    soup <- utils::read.delim(file.path(raw_snp_dir, ln_specs$soup_file[i]), stringsAsFactors = FALSE)
+  out <- lapply(seq_len(nrow(ln.specs.dt)), function(i) {
+    ln   <- ln.specs.dt$ln.lane[i]
+    vdj  <- fread(file.path(raw.mat.dir, ln.specs.dt$vdj.file[i]))
+    soup <- fread(file.path(raw.snp.dir, ln.specs.dt$soup.file[i]))
 
-    singlet_bcs <- unique(as.character(soup$barcode[soup$status == "singlet"]))
-    is_prod <- tolower(as.character(vdj$productive)) %in% c("true", "t", "1")
-    is_trb  <- toupper(as.character(vdj$chain)) == "TRB"
+    singlet.bcs <- unique(as.character(soup[status == "singlet", barcode]))
+    is.prod <- tolower(as.character(vdj$productive)) %in% c("true", "t", "1")
+    is.trb  <- toupper(as.character(vdj$chain)) == "TRB"
 
-    vdj_sub <- vdj[is_prod & is_trb & (as.character(vdj$barcode) %in% singlet_bcs), , drop = FALSE]
-    trbs <- toupper(trimws(as.character(vdj_sub$cdr3)))
+    vdj.sub <- vdj[is.prod & is.trb & (as.character(barcode) %in% singlet.bcs)]
+    trbs <- toupper(trimws(as.character(vdj.sub$cdr3)))
     keep <- !is.na(trbs) & nzchar(trbs) & grepl("^[ACDEFGHIKLMNPQRSTVWY]{5,35}$", trbs)
 
-    tibble(
-      ln_lane      = ln,
-      cell_barcode = paste0(ln, "_", as.character(vdj_sub$barcode[keep])),
-      trb_aa       = trbs[keep]
-    ) %>%
-      distinct(ln_lane, cell_barcode, trb_aa)
+    res.dt <- data.table(
+      ln.lane      = ln,
+      cell.barcode = paste0(ln, "_", as.character(vdj.sub$barcode[keep])),
+      trb.aa       = trbs[keep]
+    )
+    unique(res.dt, by = c("ln.lane", "cell.barcode", "trb.aa"))
   })
-  bind_rows(out)
+  rbindlist(out)
 }
 
-#' Comprehensive PBMC <-> Draining LN & IEDB TCRbeta clonal bridge + subset enrichment.
-compute_pbmc_ln_tcrb_bridge <- function(
-    pbmc_meta_df,
-    normalize_id_fn,
-    ln_cd4_meta_df  = NULL,
-    ln_tfh_meta_df  = NULL,
-    raw_ln_trb_df   = NULL,
-    iedb_trb_vec    = NULL,
-    ref_overlap_df  = NULL,
-    pbmc_subset_col = "cd4_compartment"
+# ------------------------------------------------------------------------------
+# Comprehensive PBMC <-> Draining LN & IEDB TCRbeta clonal bridge plus Fisher's
+# exact enrichment across PBMC CD4 compartments.
+# Boundary columns preserved:
+#   - pbmc.meta.df: cell_barcode, participant_id, CTaa, Study.arm, hbsab_over100
+#   - ln.cd4.meta.df / ln.tfh.meta.df: subject, CTaa, CD4.subset.annotation,
+#                                      tfh.subset.annotation
+#   - ref.overlap.dt: TCRB_aa
+# ------------------------------------------------------------------------------
+compute.pbmc.ln.tcrb.bridge <- function(
+    pbmc.meta.df,
+    normalize.id.fn,
+    ln.cd4.meta.df  = NULL,
+    ln.tfh.meta.df  = NULL,
+    raw.ln.trb.dt   = NULL,
+    iedb.trb.vec    = NULL,
+    ref.overlap.dt  = NULL,
+    pbmc.subset.col = "cd4_compartment"
 ) {
-  req_pbmc <- c("cell_barcode", "participant_id", "CTaa", "Study.arm", "hbsab_over100", pbmc_subset_col)
-  if (!is.data.frame(pbmc_meta_df) || !all(req_pbmc %in% colnames(pbmc_meta_df))) {
-    stop(sprintf("pbmc_meta_df missing required columns: %s", paste(setdiff(req_pbmc, colnames(pbmc_meta_df)), collapse = ", ")))
+  req.pbmc <- c("cell_barcode", "participant_id", "CTaa", "Study.arm", "hbsab_over100", pbmc.subset.col)
+  if (!is.data.frame(pbmc.meta.df) || !all(req.pbmc %in% colnames(pbmc.meta.df))) {
+    stop(sprintf("pbmc.meta.df missing required columns: %s", paste(setdiff(req.pbmc, colnames(pbmc.meta.df)), collapse = ", ")))
   }
 
-  pbmc_trb <- extract_trb_clonotypes_long(pbmc_meta_df$CTaa, pbmc_meta_df$cell_barcode) %>%
-    left_join(
-      pbmc_meta_df %>%
-        transmute(
-          cell_id       = as.character(cell_barcode),
-          pbmc_pid      = normalize_id_fn(participant_id),
-          Study.arm     = as.character(Study.arm),
-          hbsab_over100 = as.character(hbsab_over100),
-          pbmc_subset   = as.character(.data[[pbmc_subset_col]])
-        ),
-      by = "cell_id"
-    )
+  pbmc.dt <- as.data.table(pbmc.meta.df)
+  pbmc.trb.dt <- extract.trb.clonotypes.long(pbmc.dt$CTaa, pbmc.dt$cell_barcode)
+  pbmc.info.dt <- data.table(
+    cell.id       = as.character(pbmc.dt$cell_barcode),
+    pbmc.pid      = normalize.id.fn(pbmc.dt$participant_id),
+    study.arm     = as.character(pbmc.dt$Study.arm),
+    hbsab.over100 = as.character(pbmc.dt$hbsab_over100),
+    pbmc.subset   = as.character(pbmc.dt[[pbmc.subset.col]])
+  )
+  pbmc.trb.dt <- merge(pbmc.trb.dt, pbmc.info.dt, by = "cell.id", all.x = TRUE, sort = FALSE)
 
   # 1. Raw LN VDJ + Souporcell singlets
-  raw_ln_set <- if (!is.null(raw_ln_trb_df) && nrow(raw_ln_trb_df) > 0L) {
-    unique(raw_ln_trb_df$trb_aa)
+  raw.ln.set <- if (!is.null(raw.ln.trb.dt) && nrow(raw.ln.trb.dt) > 0L) {
+    unique(as.data.table(raw.ln.trb.dt)$trb.aa)
   } else {
     character(0)
   }
 
-  # 2. Annotated LN CD4 object
-  ln_cd4_trb <- if (!is.null(ln_cd4_meta_df) && nrow(ln_cd4_meta_df) > 0L) {
-    ln_ids <- if ("cell_barcode" %in% colnames(ln_cd4_meta_df)) ln_cd4_meta_df$cell_barcode else rownames(ln_cd4_meta_df)
-    extract_trb_clonotypes_long(ln_cd4_meta_df$CTaa, ln_ids) %>%
-      left_join(
-        tibble(
-          cell_id   = as.character(ln_ids),
-          ln_pid    = normalize_id_fn(ln_cd4_meta_df$subject),
-          ln_subset = as.character(ln_cd4_meta_df$CD4.subset.annotation)
-        ),
-        by = "cell_id"
-      )
-  } else {
-    tibble(cell_id = character(0), trb_aa = character(0), ln_pid = character(0), ln_subset = character(0))
-  }
-
-  # 3. Annotated LN Tfh subclusters
-  ln_tfh_trb <- if (!is.null(ln_tfh_meta_df) && nrow(ln_tfh_meta_df) > 0L) {
-    tfh_ids <- if ("cell_barcode" %in% colnames(ln_tfh_meta_df)) ln_tfh_meta_df$cell_barcode else rownames(ln_tfh_meta_df)
-    tfh_col <- if ("tfh.subset.annotation" %in% colnames(ln_tfh_meta_df)) "tfh.subset.annotation" else "CD4.subset.annotation"
-    extract_trb_clonotypes_long(ln_tfh_meta_df$CTaa, tfh_ids) %>%
-      left_join(
-        tibble(
-          cell_id        = as.character(tfh_ids),
-          ln_pid         = normalize_id_fn(ln_tfh_meta_df$subject),
-          ln_tfh_subclust = as.character(ln_tfh_meta_df[[tfh_col]])
-        ),
-        by = "cell_id"
-      )
-  } else {
-    tibble(cell_id = character(0), trb_aa = character(0), ln_pid = character(0), ln_tfh_subclust = character(0))
-  }
-
-  ln_cd4_set <- unique(ln_cd4_trb$trb_aa)
-  ln_tfh_set <- unique(c(
-    ln_cd4_trb$trb_aa[ln_cd4_trb$ln_subset == "Tfh"],
-    ln_tfh_trb$trb_aa
-  ))
-  ln_gng4_set <- unique(ln_tfh_trb$trb_aa[grepl("^GNG4", ln_tfh_trb$ln_tfh_subclust)])
-  iedb_set    <- if (!is.null(iedb_trb_vec)) unique(iedb_trb_vec) else character(0)
-
-  # Autologous (same donor) PBMC <-> LN CD4 shared pairs
-  autologous_pairs <- if (nrow(ln_cd4_trb) > 0L) {
-    inner_join(
-      pbmc_trb %>% distinct(pbmc_pid, trb_aa),
-      ln_cd4_trb %>% distinct(ln_pid, trb_aa),
-      by = c("pbmc_pid" = "ln_pid", "trb_aa" = "trb_aa")
-    ) %>%
-      rename(participant_id = pbmc_pid)
-  } else {
-    tibble(participant_id = character(0), trb_aa = character(0))
-  }
-
-  # Cell-level flags mapped back to every row of pbmc_meta_df
-  cell_bridge_summary <- pbmc_trb %>%
-    left_join(
-      autologous_pairs %>% mutate(is_autologous_pair = TRUE),
-      by = c("pbmc_pid" = "participant_id", "trb_aa" = "trb_aa")
-    ) %>%
-    group_by(cell_id) %>%
-    summarise(
-      has_resolved_trb       = TRUE,
-      shared_ln_raw_vdj      = any(trb_aa %in% raw_ln_set),
-      shared_ln_cd4          = any(trb_aa %in% ln_cd4_set),
-      shared_ln_tfh          = any(trb_aa %in% ln_tfh_set),
-      shared_ln_gng4_tfh     = any(trb_aa %in% ln_gng4_set),
-      shared_ln_autologous   = any(coalesce(is_autologous_pair, FALSE)),
-      matches_iedb_hepb      = any(trb_aa %in% iedb_set),
-      .groups                = "drop"
+  # 2. Annotated LN CD4 object (boundary columns: subject, CD4.subset.annotation)
+  ln.cd4.trb.dt <- if (!is.null(ln.cd4.meta.df) && nrow(ln.cd4.meta.df) > 0L) {
+    ln.ids <- if ("cell_barcode" %in% colnames(ln.cd4.meta.df)) ln.cd4.meta.df$cell_barcode else rownames(ln.cd4.meta.df)
+    l.trb <- extract.trb.clonotypes.long(ln.cd4.meta.df$CTaa, ln.ids)
+    l.info <- data.table(
+      cell.id   = as.character(ln.ids),
+      ln.pid    = normalize.id.fn(ln.cd4.meta.df$subject),
+      ln.subset = as.character(ln.cd4.meta.df$CD4.subset.annotation)
     )
+    merge(l.trb, l.info, by = "cell.id", all.x = TRUE, sort = FALSE)
+  } else {
+    data.table(cell.id = character(0), trb.aa = character(0), ln.pid = character(0), ln.subset = character(0))
+  }
 
-  cell_flags <- tibble(cell_barcode = as.character(pbmc_meta_df$cell_barcode)) %>%
-    left_join(cell_bridge_summary, by = c("cell_barcode" = "cell_id")) %>%
-    mutate(
-      across(
-        c(has_resolved_trb, shared_ln_raw_vdj, shared_ln_cd4, shared_ln_tfh,
-          shared_ln_gng4_tfh, shared_ln_autologous, matches_iedb_hepb),
-        ~ coalesce(.x, FALSE)
-      )
+  # 3. Annotated LN Tfh subclusters (boundary column: tfh.subset.annotation)
+  ln.tfh.trb.dt <- if (!is.null(ln.tfh.meta.df) && nrow(ln.tfh.meta.df) > 0L) {
+    tfh.ids <- if ("cell_barcode" %in% colnames(ln.tfh.meta.df)) ln.tfh.meta.df$cell_barcode else rownames(ln.tfh.meta.df)
+    tfh.col <- if ("tfh.subset.annotation" %in% colnames(ln.tfh.meta.df)) "tfh.subset.annotation" else "CD4.subset.annotation"
+    t.trb <- extract.trb.clonotypes.long(ln.tfh.meta.df$CTaa, tfh.ids)
+    t.info <- data.table(
+      cell.id         = as.character(tfh.ids),
+      ln.pid          = normalize.id.fn(ln.tfh.meta.df$subject),
+      ln.tfh.subclust = as.character(ln.tfh.meta.df[[tfh.col]])
     )
+    merge(t.trb, t.info, by = "cell.id", all.x = TRUE, sort = FALSE)
+  } else {
+    data.table(cell.id = character(0), trb.aa = character(0), ln.pid = character(0), ln.tfh.subclust = character(0))
+  }
+
+  ln.cd4.set  <- unique(ln.cd4.trb.dt$trb.aa)
+  ln.tfh.set  <- unique(c(ln.cd4.trb.dt[ln.subset == "Tfh", trb.aa], ln.tfh.trb.dt$trb.aa))
+  ln.gng4.set <- unique(ln.tfh.trb.dt[grepl("^GNG4", ln.tfh.subclust), trb.aa])
+  iedb.set    <- if (!is.null(iedb.trb.vec)) unique(iedb.trb.vec) else character(0)
+
+  # Autologous (same donor) PBMC <-> LN CD4 shared TCRbeta pairs
+  autologous.pairs.dt <- if (nrow(ln.cd4.trb.dt) > 0L) {
+    ap <- merge(
+      unique(pbmc.trb.dt[, .(participant.id = pbmc.pid, trb.aa)]),
+      unique(ln.cd4.trb.dt[, .(participant.id = ln.pid, trb.aa)]),
+      by = c("participant.id", "trb.aa")
+    )
+    ap[, is.autologous.pair := TRUE]
+    ap
+  } else {
+    data.table(participant.id = character(0), trb.aa = character(0), is.autologous.pair = logical(0))
+  }
+
+  # Cell-level bridge flags mapped back to every PBMC cell in exact input order
+  pbmc.trb.flagged <- merge(
+    pbmc.trb.dt,
+    autologous.pairs.dt,
+    by.x = c("pbmc.pid", "trb.aa"),
+    by.y = c("participant.id", "trb.aa"),
+    all.x = TRUE,
+    sort  = FALSE
+  )
+  cell.bridge.sum <- pbmc.trb.flagged[, .(
+    has.resolved.trb     = TRUE,
+    shared.ln.raw.vdj    = any(trb.aa %in% raw.ln.set),
+    shared.ln.cd4        = any(trb.aa %in% ln.cd4.set),
+    shared.ln.tfh        = any(trb.aa %in% ln.tfh.set),
+    shared.ln.gng4.tfh   = any(trb.aa %in% ln.gng4.set),
+    shared.ln.autologous = any(fcoalesce(is.autologous.pair, FALSE)),
+    matches.iedb.hepb    = any(trb.aa %in% iedb.set)
+  ), by = cell.id]
+
+  target.bcs <- as.character(pbmc.dt$cell_barcode)
+  cell.flags.dt <- merge(
+    data.table(cell.barcode = target.bcs),
+    cell.bridge.sum,
+    by.x  = "cell.barcode",
+    by.y  = "cell.id",
+    all.x = TRUE,
+    sort  = FALSE
+  )
+  cell.flags.dt <- cell.flags.dt[match(target.bcs, cell.barcode)]
+  flag.cols <- c(
+    "has.resolved.trb", "shared.ln.raw.vdj", "shared.ln.cd4",
+    "shared.ln.tfh", "shared.ln.gng4.tfh", "shared.ln.autologous", "matches.iedb.hepb"
+  )
+  for (fc in flag.cols) {
+    set(cell.flags.dt, i = which(is.na(cell.flags.dt[[fc]])), j = fc, value = FALSE)
+  }
+  stopifnot(identical(cell.flags.dt$cell.barcode, target.bcs))
 
   # Detailed shared clonotype table (PBMC <-> LN CD4)
-  shared_clones_tbl <- if (nrow(ln_cd4_trb) > 0L) {
-    pbmc_sum <- pbmc_trb %>%
-      filter(trb_aa %in% ln_cd4_set) %>%
-      group_by(trb_aa) %>%
-      summarise(
-        n_pbmc_cells   = n_distinct(cell_id),
-        n_pbmc_donors  = n_distinct(pbmc_pid),
-        pbmc_donors    = paste(sort(unique(pbmc_pid)), collapse = ";"),
-        pbmc_subsets   = paste(sort(unique(pbmc_subset)), collapse = ";"),
-        n_aim_th_cells = n_distinct(cell_id[pbmc_subset %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th")]),
-        .groups        = "drop"
-      )
-    ln_sum <- ln_cd4_trb %>%
-      filter(trb_aa %in% unique(pbmc_trb$trb_aa)) %>%
-      group_by(trb_aa) %>%
-      summarise(
-        n_ln_cd4_cells = n_distinct(cell_id),
-        n_ln_donors    = n_distinct(ln_pid),
-        ln_donors      = paste(sort(unique(ln_pid)), collapse = ";"),
-        ln_cd4_subsets = paste(sort(unique(ln_subset)), collapse = ";"),
-        n_ln_tfh_cells = n_distinct(cell_id[ln_subset == "Tfh"]),
-        .groups        = "drop"
-      )
-    tfh_sub_sum <- if (nrow(ln_tfh_trb) > 0L) {
-      ln_tfh_trb %>%
-        group_by(trb_aa) %>%
-        summarise(
-          ln_tfh_subclusters = paste(sort(unique(ln_tfh_subclust)), collapse = ";"),
-          .groups            = "drop"
-        )
+  shared.clones.dt <- if (nrow(ln.cd4.trb.dt) > 0L) {
+    pbmc.sum <- pbmc.trb.dt[trb.aa %in% ln.cd4.set, .(
+      n.pbmc.cells   = uniqueN(cell.id),
+      n.pbmc.donors  = uniqueN(pbmc.pid),
+      pbmc.donors    = paste(sort(unique(pbmc.pid)), collapse = ";"),
+      pbmc.subsets   = paste(sort(unique(pbmc.subset)), collapse = ";"),
+      n.aim.th.cells = uniqueN(cell.id[pbmc.subset %in% c("AIM_Polyfunctional_Th", "AIM_OX40_Activated_Th")])
+    ), by = trb.aa]
+
+    pbmc.trb.set <- unique(pbmc.trb.dt$trb.aa)
+    ln.sum <- ln.cd4.trb.dt[trb.aa %in% pbmc.trb.set, .(
+      n.ln.cd4.cells = uniqueN(cell.id),
+      n.ln.donors    = uniqueN(ln.pid),
+      ln.donors      = paste(sort(unique(ln.pid)), collapse = ";"),
+      ln.cd4.subsets = paste(sort(unique(ln.subset)), collapse = ";"),
+      n.ln.tfh.cells = uniqueN(cell.id[ln.subset == "Tfh"])
+    ), by = trb.aa]
+
+    tfh.sub.sum <- if (nrow(ln.tfh.trb.dt) > 0L) {
+      ln.tfh.trb.dt[, .(
+        ln.tfh.subclusters = paste(sort(unique(ln.tfh.subclust)), collapse = ";")
+      ), by = trb.aa]
     } else {
-      tibble(trb_aa = character(0), ln_tfh_subclusters = character(0))
+      data.table(trb.aa = character(0), ln.tfh.subclusters = character(0))
     }
 
-    inner_join(pbmc_sum, ln_sum, by = "trb_aa") %>%
-      left_join(tfh_sub_sum, by = "trb_aa") %>%
-      mutate(
-        sharing_class     = ifelse(trb_aa %in% autologous_pairs$trb_aa, "Autologous (Same-Donor)", "Public (Cross-Donor)"),
-        in_raw_ln_vdj     = trb_aa %in% raw_ln_set,
-        matches_iedb_hepb = trb_aa %in% iedb_set
-      ) %>%
-      arrange(desc(sharing_class == "Autologous (Same-Donor)"), desc(n_aim_th_cells), desc(n_ln_tfh_cells), desc(n_pbmc_cells))
+    sc.dt <- merge(pbmc.sum, ln.sum, by = "trb.aa", sort = FALSE)
+    sc.dt <- merge(sc.dt, tfh.sub.sum, by = "trb.aa", all.x = TRUE, sort = FALSE)
+    sc.dt[, `:=`(
+      sharing.class     = ifelse(trb.aa %in% autologous.pairs.dt$trb.aa, "Autologous (Same-Donor)", "Public (Cross-Donor)"),
+      in.raw.ln.vdj     = trb.aa %in% raw.ln.set,
+      matches.iedb.hepb = trb.aa %in% iedb.set
+    )]
+    sc.dt[, .is.auto := sharing.class == "Autologous (Same-Donor)"]
+    setorder(sc.dt, -.is.auto, -n.aim.th.cells, -n.ln.tfh.cells, -n.pbmc.cells)
+    sc.dt[, .is.auto := NULL]
+    sc.dt
   } else {
-    tibble()
+    data.table()
   }
 
-  # Cross-tabulation matrix: PBMC CD4 compartment x LN CD4 subset (among shared TRBs)
-  compartment_ln_cross <- if (nrow(ln_cd4_trb) > 0L) {
-    inner_join(
-      pbmc_trb %>% distinct(trb_aa, pbmc_subset),
-      ln_cd4_trb %>% distinct(trb_aa, ln_subset),
-      by = "trb_aa",
-      relationship = "many-to-many"
-    ) %>%
-      count(pbmc_subset, ln_subset, name = "n_shared_clonotypes")
+  # Cross-tabulation matrix: PBMC CD4 compartment x LN CD4 subset (unique shared TRBs)
+  compartment.ln.cross.dt <- if (nrow(ln.cd4.trb.dt) > 0L) {
+    cross.dt <- merge(
+      unique(pbmc.trb.dt[, .(trb.aa, pbmc.subset)]),
+      unique(ln.cd4.trb.dt[, .(trb.aa, ln.subset)]),
+      by = "trb.aa",
+      allow.cartesian = TRUE
+    )
+    cross.dt[, .(n.shared.clonotypes = .N), by = .(pbmc.subset, ln.subset)]
   } else {
-    tibble(pbmc_subset = character(0), ln_subset = character(0), n_shared_clonotypes = integer(0))
+    data.table(pbmc.subset = character(0), ln.subset = character(0), n.shared.clonotypes = integer(0))
   }
 
-  # Fisher's exact enrichment of LN-CD4-shared & LN-Tfh-shared TCRB cells per PBMC subset
-  # (restricted to PBMC cells with a resolved TRB chain for an unbiased denominator)
-  trb_cells_df <- pbmc_meta_df %>%
-    select(cell_barcode, all_of(pbmc_subset_col)) %>%
-    rename(pbmc_subset = all_of(pbmc_subset_col)) %>%
-    mutate(cell_barcode = as.character(cell_barcode), pbmc_subset = as.character(pbmc_subset)) %>%
-    inner_join(cell_flags %>% filter(has_resolved_trb), by = "cell_barcode")
+  # Fisher's exact enrichment of LN-shared TCRbeta cells per PBMC subset
+  # (denominator restricted to PBMC cells with a resolved TRB chain)
+  trb.cells.dt <- merge(
+    data.table(
+      cell.barcode = as.character(pbmc.dt$cell_barcode),
+      pbmc.subset  = as.character(pbmc.dt[[pbmc.subset.col]])
+    ),
+    cell.flags.dt[has.resolved.trb == TRUE],
+    by = "cell.barcode",
+    sort = FALSE
+  )
 
-  subsets_obs <- sort(unique(trb_cells_df$pbmc_subset))
-  enrichment_tbl <- if (nrow(trb_cells_df) > 0L && length(subsets_obs) >= 2L) {
-    lapply(subsets_obs, function(sb) {
-      in_sb  <- trb_cells_df$pbmc_subset == sb
-      sh_cd4 <- trb_cells_df$shared_ln_cd4
-      sh_tfh <- trb_cells_df$shared_ln_tfh
+  subsets.obs <- sort(unique(trb.cells.dt$pbmc.subset))
+  enrichment.dt <- if (nrow(trb.cells.dt) > 0L && length(subsets.obs) >= 2L) {
+    enr.list <- lapply(subsets.obs, function(sb) {
+      in.sb  <- trb.cells.dt$pbmc.subset == sb
+      sh.cd4 <- trb.cells.dt$shared.ln.cd4
+      sh.tfh <- trb.cells.dt$shared.ln.tfh
 
-      ft_cd4 <- stats::fisher.test(matrix(c(
-        sum(in_sb & sh_cd4),  sum(!in_sb & sh_cd4),
-        sum(in_sb & !sh_cd4), sum(!in_sb & !sh_cd4)
+      ft.cd4 <- stats::fisher.test(matrix(c(
+        sum(in.sb & sh.cd4),  sum(!in.sb & sh.cd4),
+        sum(in.sb & !sh.cd4), sum(!in.sb & !sh.cd4)
       ), nrow = 2))
-      ft_tfh <- stats::fisher.test(matrix(c(
-        sum(in_sb & sh_tfh),  sum(!in_sb & sh_tfh),
-        sum(in_sb & !sh_tfh), sum(!in_sb & !sh_tfh)
+      ft.tfh <- stats::fisher.test(matrix(c(
+        sum(in.sb & sh.tfh),  sum(!in.sb & sh.tfh),
+        sum(in.sb & !sh.tfh), sum(!in.sb & !sh.tfh)
       ), nrow = 2))
 
-      tibble(
-        pbmc_subset         = sb,
-        n_trb_cells         = sum(in_sb),
-        n_shared_ln_cd4     = sum(in_sb & sh_cd4),
-        pct_shared_ln_cd4   = round(100 * mean(sh_cd4[in_sb]), 2),
-        or_ln_cd4           = round(unname(ft_cd4$estimate), 2),
-        p_ln_cd4            = ft_cd4$p.value,
-        n_shared_ln_tfh     = sum(in_sb & sh_tfh),
-        pct_shared_ln_tfh   = round(100 * mean(sh_tfh[in_sb]), 2),
-        or_ln_tfh           = round(unname(ft_tfh$estimate), 2),
-        p_ln_tfh            = ft_tfh$p.value
+      data.table(
+        pbmc.subset       = sb,
+        n.trb.cells       = sum(in.sb),
+        n.shared.ln.cd4   = sum(in.sb & sh.cd4),
+        pct.shared.ln.cd4 = round(100 * mean(sh.cd4[in.sb]), 2),
+        or.ln.cd4         = round(unname(ft.cd4$estimate), 2),
+        p.ln.cd4          = ft.cd4$p.value,
+        n.shared.ln.tfh   = sum(in.sb & sh.tfh),
+        pct.shared.ln.tfh = round(100 * mean(sh.tfh[in.sb]), 2),
+        or.ln.tfh         = round(unname(ft.tfh$estimate), 2),
+        p.ln.tfh          = ft.tfh$p.value
       )
-    }) %>%
-      bind_rows() %>%
-      mutate(
-        padj_ln_cd4 = stats::p.adjust(p_ln_cd4, method = "BH"),
-        padj_ln_tfh = stats::p.adjust(p_ln_tfh, method = "BH")
-      ) %>%
-      arrange(p_ln_cd4)
+    })
+    e.dt <- rbindlist(enr.list)
+    e.dt[, `:=`(
+      padj.ln.cd4 = stats::p.adjust(p.ln.cd4, method = "BH"),
+      padj.ln.tfh = stats::p.adjust(p.ln.tfh, method = "BH")
+    )]
+    setorder(e.dt, p.ln.cd4)
+    e.dt
   } else {
-    tibble()
+    data.table()
   }
 
-  # Audit against prior 20260324_tcrb_lymphnodeAIM_overlap_counts.csv manifest if supplied
-  ref_audit <- if (!is.null(ref_overlap_df) && "TCRB_aa" %in% colnames(ref_overlap_df)) {
-    ref_seqs <- toupper(trimws(as.character(ref_overlap_df$TCRB_aa)))
-    tibble(
-      n_reference_tcrb       = length(ref_seqs),
-      n_in_pbmc_trb          = sum(ref_seqs %in% unique(pbmc_trb$trb_aa)),
-      n_in_raw_ln_singlet_vdj = sum(ref_seqs %in% raw_ln_set),
-      n_in_ln_cd4_obj        = sum(ref_seqs %in% ln_cd4_set),
-      n_shared_pbmc_and_ln_raw = sum(ref_seqs %in% intersect(unique(pbmc_trb$trb_aa), raw_ln_set)),
-      n_shared_pbmc_and_ln_cd4 = sum(ref_seqs %in% intersect(unique(pbmc_trb$trb_aa), ln_cd4_set))
+  # Audit against prior 20260324_tcrb_lymphnodeAIM_overlap_counts.csv (boundary column: TCRB_aa)
+  ref.audit.dt <- if (!is.null(ref.overlap.dt) && "TCRB_aa" %in% colnames(ref.overlap.dt)) {
+    ref.seqs <- toupper(trimws(as.character(ref.overlap.dt$TCRB_aa)))
+    pbmc.trb.set <- unique(pbmc.trb.dt$trb.aa)
+    data.table(
+      n.reference.tcrb         = length(ref.seqs),
+      n.in.pbmc.trb            = sum(ref.seqs %in% pbmc.trb.set),
+      n.in.raw.ln.singlet.vdj  = sum(ref.seqs %in% raw.ln.set),
+      n.in.ln.cd4.obj          = sum(ref.seqs %in% ln.cd4.set),
+      n.shared.pbmc.and.ln.raw = sum(ref.seqs %in% intersect(pbmc.trb.set, raw.ln.set)),
+      n.shared.pbmc.and.ln.cd4 = sum(ref.seqs %in% intersect(pbmc.trb.set, ln.cd4.set))
     )
   } else {
-    tibble()
+    data.table()
   }
 
+  # Drop internal helper column before returning autologous.pairs.dt
+  autologous.out.dt <- autologous.pairs.dt[, .(participant.id, trb.aa)]
+
   list(
-    cell_flags           = cell_flags,
-    shared_clones_tbl    = shared_clones_tbl,
-    autologous_pairs     = autologous_pairs,
-    compartment_ln_cross = compartment_ln_cross,
-    enrichment_tbl       = enrichment_tbl,
-    ref_audit            = ref_audit
+    cell.flags.dt           = cell.flags.dt,
+    shared.clones.dt        = shared.clones.dt,
+    autologous.pairs.dt     = autologous.out.dt,
+    compartment.ln.cross.dt = compartment.ln.cross.dt,
+    enrichment.dt           = enrichment.dt,
+    ref.audit.dt            = ref.audit.dt
   )
 }

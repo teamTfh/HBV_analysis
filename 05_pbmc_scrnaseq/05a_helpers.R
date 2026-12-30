@@ -1,25 +1,33 @@
 # ==============================================================================
 # 05a_helpers.R
-# Pure, unit-testable helper functions for Phase 1 PBMC/AIM scRNA-seq + TCR
-# ingestion, exact sequence-based HTO demultiplexing, Souporcell SNP-cluster
-# concordance checking, ADT harmonization, and clinical metadata joining.
+# Pure, unit-testable data.table helper functions for Phase 1 PBMC/AIM
+# scRNA-seq + TCR ingestion, exact sequence-based HTO demultiplexing,
+# Souporcell SNP-cluster concordance checking, ADT harmonization, and
+# clinical metadata joining.
 #
 # Reference conventions: ES_HepB/20260528_hbv_pipeline.R
 # Manifest source of truth: data/scrna_raw/manifests/HTO_taglist.csv
-#   (NEVER use hbv_sample_set.csv label column — it repeats C0258 for Hashtag 9)
-#   (NEVER use substring grep("Hashtag-1") — it collides with Hashtag-10/11/12)
+#   - NEVER use hbv_sample_set.csv label column (repeats C0258 for Hashtag 9).
+#   - NEVER use substring grep("Hashtag-1") (collides with Hashtag-10/11/12).
+#
+# Naming convention:
+#   - All helper functions, arguments, internal objects, and working columns
+#     use period-separated names (e.g., hto.dt, soup.dt, participant.id).
+#   - External file/API/package schemas (e.g., CellRanger/Souporcell columns,
+#     HTO_taglist.csv columns, outs/master_participant_modality_matrix.csv,
+#     Seurat/HTODemux/scRepertoire outputs) are preserved verbatim at
+#     import/export boundaries and noted inline.
 # ==============================================================================
 
 suppressPackageStartupMessages({
-  library(dplyr)
-  library(tidyr)
-  library(tibble)
-  library(stringr)
-  library(Matrix)
+  library(data.table)   # Primary tabular format ([i, j, by], merge, rbindlist)
+  library(stringr)      # Consistent regex matching and trimming
+  library(Matrix)       # Sparse count matrix operations
 })
 
 # Exact mapping from lane name (orig.ident) to column in HTO_taglist.csv
-.LANE_TO_MANIFEST_COL <- c(
+# (boundary column names preserved verbatim from HTO_taglist.csv).
+lane.to.manifest.col <- c(
   FACS        = "FACS_MACS",
   MACS        = "FACS_MACS",
   HBV1_GEMX_T = "HBV1",
@@ -31,26 +39,27 @@ suppressPackageStartupMessages({
 )
 
 # Exact ADT antibody alias harmonization across sequencing batches
-.ADT_ALIAS_MAP <- c(
+adt.alias.map <- c(
   CD183 = "CXCR3",
   CD279 = "PD1",
   CD197 = "CCR7"
 )
 
-# Canonical 3-level study arm factor order
-.STUDY_ARM_LEVELS <- c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG")
+# Canonical 3-level study arm factor order (keeps HBVnaive-CpG level explicit)
+study.arm.levels <- c("HBVnaive-Alum", "HBVimmune-Alum", "HBVnaive-CpG")
 
-#' Normalize scRNA-seq / manifest / clinical participant IDs to canonical "hbvx-NNNN".
-#'
-#' Handles:
-#'   - "10v3w1", "33v1w1" (TNF pilot HTO tokens)
-#'   - "NLV-HBX-0028" (missing V in HBV1/HBV2 columns of HTO_taglist.csv)
-#'   - "NLV-HBVX-0058LNa", "NLV-HBX-0033LNb" (with LN replicate suffix)
-#'   - "LN33a", "LN58c" (raw feature IDs for LN hashtags)
-#'   - "28", "0058", 58 (bare numeric IDs)
-#'   - "hbvx-0008", "hbvx_0043"
-#' Returns NA_character_ for empty, NA, non-matching, 0, or negative values.
-normalize_scrna_participant_id <- function(x) {
+# ------------------------------------------------------------------------------
+# Standardize scRNA-seq / manifest / clinical participant IDs to "hbvx-NNNN".
+# Handles:
+#   - "10v3w1", "33v1w1" (TNF pilot HTO tokens)
+#   - "NLV-HBX-0028" (missing V in HBV1/HBV2 columns of HTO_taglist.csv)
+#   - "NLV-HBVX-0058LNa", "NLV-HBX-0033LNb" (with LN replicate suffix)
+#   - "LN33a", "LN58c" (raw feature IDs for LN hashtags)
+#   - "28", "0058", 58 (bare positive numeric IDs)
+#   - "hbvx-0008", "hbvx_0043"
+# Returns NA_character_ for empty, NA, non-matching, 0, or negative values.
+# ------------------------------------------------------------------------------
+normalize.scrna.participant.id <- function(x) {
   if (length(x) == 0L) return(character(0))
   vapply(as.character(x), function(val) {
     if (is.na(val)) return(NA_character_)
@@ -60,123 +69,131 @@ normalize_scrna_participant_id <- function(x) {
     }
 
     # 1. NLV-HBX-NNNN / NLV-HBVX-NNNN / HBVX-NNNN (optional LN[abc]? suffix)
-    m_hbv <- regmatches(s, regexec("^(?:nlv[-_])?hbv?x[-_]?0*([1-9][0-9]{0,3})(?:ln[abc]?)?$", s))[[1]]
-    if (length(m_hbv) == 2L && nzchar(m_hbv[2])) {
-      return(sprintf("hbvx-%04d", as.integer(m_hbv[2])))
+    m.hbv <- regmatches(s, regexec("^(?:nlv[-_])?hbv?x[-_]?0*([1-9][0-9]{0,3})(?:ln[abc]?)?$", s))[[1]]
+    if (length(m.hbv) == 2L && nzchar(m.hbv[2])) {
+      return(sprintf("hbvx-%04d", as.integer(m.hbv[2])))
     }
 
     # 2. TNF pilot token: 10v3w1, 33v1w1
-    m_tnf <- regmatches(s, regexec("^0*([1-9][0-9]{0,3})v[0-9]+w[0-9]+$", s))[[1]]
-    if (length(m_tnf) == 2L && nzchar(m_tnf[2])) {
-      return(sprintf("hbvx-%04d", as.integer(m_tnf[2])))
+    m.tnf <- regmatches(s, regexec("^0*([1-9][0-9]{0,3})v[0-9]+w[0-9]+$", s))[[1]]
+    if (length(m.tnf) == 2L && nzchar(m.tnf[2])) {
+      return(sprintf("hbvx-%04d", as.integer(m.tnf[2])))
     }
 
     # 3. Raw LN feature ID: LN33a, LN58c, LN0033b
-    m_ln <- regmatches(s, regexec("^ln0*([1-9][0-9]{0,3})[abc]?$", s))[[1]]
-    if (length(m_ln) == 2L && nzchar(m_ln[2])) {
-      return(sprintf("hbvx-%04d", as.integer(m_ln[2])))
+    m.ln <- regmatches(s, regexec("^ln0*([1-9][0-9]{0,3})[abc]?$", s))[[1]]
+    if (length(m.ln) == 2L && nzchar(m.ln[2])) {
+      return(sprintf("hbvx-%04d", as.integer(m.ln[2])))
     }
 
     # 4. Bare positive integer ID: "28", "0058"
-    m_num <- regmatches(s, regexec("^0*([1-9][0-9]{0,3})$", s))[[1]]
-    if (length(m_num) == 2L && nzchar(m_num[2])) {
-      return(sprintf("hbvx-%04d", as.integer(m_num[2])))
+    m.num <- regmatches(s, regexec("^0*([1-9][0-9]{0,3})$", s))[[1]]
+    if (length(m.num) == 2L && nzchar(m.num[2])) {
+      return(sprintf("hbvx-%04d", as.integer(m.num[2])))
     }
 
     NA_character_
   }, character(1), USE.NAMES = FALSE)
 }
 
-#' Parse a non-empty manifest sample token from HTO_taglist.csv into its expected
-#' CellRanger Antibody Capture feature ID, canonical participant_id, tissue, LN
-#' replicate, and explicit visit (if encoded in the token).
-parse_hto_sample_token <- function(manifest_sample) {
-  if (!is.character(manifest_sample) || length(manifest_sample) == 0L) {
-    stop("manifest_sample must be a non-empty character vector.")
+# ------------------------------------------------------------------------------
+# Parse a non-empty manifest sample token from HTO_taglist.csv into its expected
+# CellRanger Antibody Capture feature ID, canonical participant.id, tissue,
+# LN replicate letter, and explicit visit (if encoded in the token).
+# ------------------------------------------------------------------------------
+parse.hto.sample.token <- function(manifest.sample) {
+  if (!is.character(manifest.sample) || length(manifest.sample) == 0L) {
+    stop("manifest.sample must be a non-empty character vector.")
   }
 
-  rows <- lapply(manifest_sample, function(raw) {
+  rows <- lapply(manifest.sample, function(raw) {
     if (is.na(raw) || !nzchar(trimws(raw))) {
-      stop("Empty or NA token passed to parse_hto_sample_token().")
+      stop("Empty or NA token passed to parse.hto.sample.token().")
     }
     tok <- trimws(raw)
 
-    # Case 1: TNF pilot format (e.g. 10v3w1, 33v1w1)
-    m_tnf <- regmatches(tok, regexec("^([0-9]+)(v[0-9]+w[0-9]+)$", tok, ignore.case = TRUE))[[1]]
-    if (length(m_tnf) == 3L) {
-      return(tibble(
-        manifest_sample     = tok,
-        expected_feature_id = tok,
-        participant_id      = normalize_scrna_participant_id(tok),
+    # Case 1: TNF pilot format (e.g., 10v3w1, 33v1w1)
+    m.tnf <- regmatches(tok, regexec("^([0-9]+)(v[0-9]+w[0-9]+)$", tok, ignore.case = TRUE))[[1]]
+    if (length(m.tnf) == 3L) {
+      return(data.table(
+        manifest.sample     = tok,
+        expected.feature.id = tok,
+        participant.id      = normalize.scrna.participant.id(tok),
         tissue              = "PBMC",
-        ln_replicate        = NA_character_,
-        explicit_visit      = tolower(m_tnf[3])
+        ln.replicate        = NA_character_,
+        explicit.visit      = tolower(m.tnf[3])
       ))
     }
 
-    # Case 2: LN biopsy replicate format (e.g. NLV-HBX-0033LNa, NLV-HBVX-0058LNc)
-    m_ln <- regmatches(
+    # Case 2: LN biopsy replicate format (e.g., NLV-HBX-0033LNa, NLV-HBVX-0058LNc)
+    m.ln <- regmatches(
       tok,
       regexec("^(?:NLV[-_])?HBV?X[-_]?0*([1-9][0-9]{0,3})LN([abc])$", tok, ignore.case = TRUE)
     )[[1]]
-    if (length(m_ln) == 3L) {
-      num <- as.integer(m_ln[2])
-      rep_chr <- tolower(m_ln[3])
-      return(tibble(
-        manifest_sample     = tok,
-        expected_feature_id = paste0("LN", num, rep_chr),
-        participant_id      = sprintf("hbvx-%04d", num),
+    if (length(m.ln) == 3L) {
+      num <- as.integer(m.ln[2])
+      rep.chr <- tolower(m.ln[3])
+      return(data.table(
+        manifest.sample     = tok,
+        expected.feature.id = paste0("LN", num, rep.chr),
+        participant.id      = sprintf("hbvx-%04d", num),
         tissue              = "LN",
-        ln_replicate        = rep_chr,
-        explicit_visit      = "ln_bx"
+        ln.replicate        = rep.chr,
+        explicit.visit      = "ln_bx"
       ))
     }
 
-    # Case 3: PBMC HBV format (e.g. NLV-HBX-0028, NLV-HBVX-0058)
-    m_pbmc <- regmatches(
+    # Case 3: PBMC HBV format (e.g., NLV-HBX-0028, NLV-HBVX-0058)
+    m.pbmc <- regmatches(
       tok,
       regexec("^(?:NLV[-_])?HBV?X[-_]?0*([1-9][0-9]{0,3})$", tok, ignore.case = TRUE)
     )[[1]]
-    if (length(m_pbmc) == 2L) {
-      num <- as.integer(m_pbmc[2])
-      return(tibble(
-        manifest_sample     = tok,
-        expected_feature_id = as.character(num),
-        participant_id      = sprintf("hbvx-%04d", num),
+    if (length(m.pbmc) == 2L) {
+      num <- as.integer(m.pbmc[2])
+      return(data.table(
+        manifest.sample     = tok,
+        expected.feature.id = as.character(num),
+        participant.id      = sprintf("hbvx-%04d", num),
         tissue              = "PBMC",
-        ln_replicate        = NA_character_,
-        explicit_visit      = NA_character_
+        ln.replicate        = NA_character_,
+        explicit.visit      = NA_character_
       ))
     }
 
     stop(sprintf("Unrecognized HTO manifest sample token: '%s'", tok))
   })
 
-  bind_rows(rows)
+  rbindlist(rows)
 }
 
-#' Build a validated exact HTO manifest and HTO/ADT feature split for a single lane.
-build_lane_hto_manifest <- function(hto_taglist_df, lane, ab_feature_ids) {
-  if (!is.character(lane) || length(lane) != 1L || !(lane %in% names(.LANE_TO_MANIFEST_COL))) {
+# ------------------------------------------------------------------------------
+# Build a validated exact HTO manifest and HTO/ADT feature split for a lane.
+# Verifies all 12 rows of HTO_taglist.csv have unique valid 15-bp [ACGT] oligos
+# and prevents any unmapped numeric/LN HTO feature from leaking into ADT.
+# ------------------------------------------------------------------------------
+build.lane.hto.manifest <- function(hto.taglist.dt, lane, ab.feature.ids) {
+  if (!is.character(lane) || length(lane) != 1L || !(lane %in% names(lane.to.manifest.col))) {
     stop(sprintf(
       "Unknown lane '%s'. Expected one of: %s",
       as.character(lane),
-      paste(names(.LANE_TO_MANIFEST_COL), collapse = ", ")
+      paste(names(lane.to.manifest.col), collapse = ", ")
     ))
   }
-  if (!is.data.frame(hto_taglist_df) || !("sequence" %in% colnames(hto_taglist_df))) {
-    stop("hto_taglist_df must be a data.frame containing a 'sequence' column.")
+  if (!is.data.frame(hto.taglist.dt) || !("sequence" %in% colnames(hto.taglist.dt))) {
+    stop("hto.taglist.dt must be a data.frame/data.table containing a 'sequence' column.")
   }
-  if (!is.character(ab_feature_ids) || length(ab_feature_ids) == 0L || anyNA(ab_feature_ids)) {
-    stop("ab_feature_ids must be a non-empty character vector without NAs.")
+  if (!is.character(ab.feature.ids) || length(ab.feature.ids) == 0L || anyNA(ab.feature.ids)) {
+    stop("ab.feature.ids must be a non-empty character vector without NAs.")
   }
-  if (anyDuplicated(ab_feature_ids) > 0L) {
-    stop("ab_feature_ids contains duplicate feature names.")
+  if (anyDuplicated(ab.feature.ids) > 0L) {
+    stop("ab.feature.ids contains duplicate feature names.")
   }
 
-  seqs <- toupper(trimws(as.character(hto_taglist_df$sequence)))
-  if (nrow(hto_taglist_df) != 12L) {
-    stop(sprintf("Expected 12 rows in HTO_taglist.csv, found %d.", nrow(hto_taglist_df)))
+  hto.dt <- as.data.table(hto.taglist.dt)
+  # Boundary column 'sequence' preserved from HTO_taglist.csv
+  seqs <- toupper(trimws(as.character(hto.dt$sequence)))
+  if (nrow(hto.dt) != 12L) {
+    stop(sprintf("Expected 12 rows in HTO_taglist.csv, found %d.", nrow(hto.dt)))
   }
   if (anyNA(seqs) || any(!grepl("^[ACGT]{15}$", seqs))) {
     stop("All HTO_taglist.csv sequences must be valid 15-bp [ACGT] strings with no NAs.")
@@ -185,71 +202,79 @@ build_lane_hto_manifest <- function(hto_taglist_df, lane, ab_feature_ids) {
     stop("HTO_taglist.csv contains duplicate oligo sequences.")
   }
 
-  manifest_col <- unname(.LANE_TO_MANIFEST_COL[lane])
-  if (!(manifest_col %in% colnames(hto_taglist_df))) {
-    stop(sprintf("Column '%s' not found in hto_taglist_df.", manifest_col))
+  manifest.col <- unname(lane.to.manifest.col[lane])
+  if (!(manifest.col %in% colnames(hto.dt))) {
+    stop(sprintf("Column '%s' not found in hto.taglist.dt.", manifest.col))
   }
 
-  tag_tbl <- tibble(
-    hashtag_num     = seq_len(nrow(hto_taglist_df)),
-    hashtag_id      = sprintf("Hashtag-%02d", hashtag_num),
-    hto_sequence    = seqs,
-    manifest_sample = trimws(as.character(hto_taglist_df[[manifest_col]]))
-  ) %>%
-    filter(!is.na(manifest_sample), nzchar(manifest_sample))
+  tag.dt <- data.table(
+    hashtag.num     = seq_len(nrow(hto.dt)),
+    hashtag.id      = sprintf("Hashtag-%02d", seq_len(nrow(hto.dt))),
+    hto.sequence    = seqs,
+    manifest.sample = trimws(as.character(hto.dt[[manifest.col]]))
+  )
+  tag.dt <- tag.dt[!is.na(manifest.sample) & nzchar(manifest.sample)]
 
-  if (nrow(tag_tbl) < 2L) {
-    stop(sprintf("Lane '%s' must have at least 2 HTO entries in column '%s'.", lane, manifest_col))
+  if (nrow(tag.dt) < 2L) {
+    stop(sprintf("Lane '%s' must have at least 2 HTO entries in column '%s'.", lane, manifest.col))
   }
 
-  parsed <- parse_hto_sample_token(tag_tbl$manifest_sample)
-  manifest <- tag_tbl %>%
-    mutate(lane = lane, manifest_col = manifest_col) %>%
-    bind_cols(parsed %>% select(-manifest_sample)) %>%
-    select(
-      lane, manifest_col, hashtag_num, hashtag_id, hto_sequence,
-      expected_feature_id, manifest_sample, participant_id, tissue,
-      ln_replicate, explicit_visit
-    )
+  parsed.dt <- parse.hto.sample.token(tag.dt$manifest.sample)
+  # Bind parsed fields side-by-side preserving exact Hashtag-01..Hashtag-12 row order
+  manifest.dt <- data.table(
+    lane                = lane,
+    manifest.col        = manifest.col,
+    hashtag.num         = tag.dt$hashtag.num,
+    hashtag.id          = tag.dt$hashtag.id,
+    hto.sequence        = tag.dt$hto.sequence,
+    expected.feature.id = parsed.dt$expected.feature.id,
+    manifest.sample     = tag.dt$manifest.sample,
+    participant.id      = parsed.dt$participant.id,
+    tissue              = parsed.dt$tissue,
+    ln.replicate        = parsed.dt$ln.replicate,
+    explicit.visit      = parsed.dt$explicit.visit
+  )
 
-  if (anyDuplicated(manifest$expected_feature_id) > 0L) {
-    stop(sprintf("Lane '%s' manifest has duplicate expected_feature_id entries.", lane))
+  if (anyDuplicated(manifest.dt$expected.feature.id) > 0L) {
+    stop(sprintf("Lane '%s' manifest has duplicate expected.feature.id entries.", lane))
   }
-  missing_htos <- setdiff(manifest$expected_feature_id, ab_feature_ids)
-  if (length(missing_htos) > 0L) {
+  missing.htos <- setdiff(manifest.dt$expected.feature.id, ab.feature.ids)
+  if (length(missing.htos) > 0L) {
     stop(sprintf(
       "Lane '%s' is missing expected HTO feature ID(s) from Antibody Capture: %s",
-      lane, paste(missing_htos, collapse = ", ")
+      lane, paste(missing.htos, collapse = ", ")
     ))
   }
 
-  adt_features <- setdiff(ab_feature_ids, manifest$expected_feature_id)
-  if (length(adt_features) < 1L) {
+  adt.features <- setdiff(ab.feature.ids, manifest.dt$expected.feature.id)
+  if (length(adt.features) < 1L) {
     stop(sprintf("Lane '%s' has no non-HTO ADT features remaining after split.", lane))
   }
 
   # Safety check: ensure no stray numeric or LN-prefixed HTO token leaked into ADT
-  stray_hto <- adt_features[grepl("^(?:[0-9]+|LN[0-9]+[abc]?|[0-9]+v[0-9]+w[0-9]+)$", adt_features, ignore.case = TRUE)]
-  if (length(stray_hto) > 0L) {
+  stray.hto <- adt.features[grepl("^(?:[0-9]+|LN[0-9]+[abc]?|[0-9]+v[0-9]+w[0-9]+)$", adt.features, ignore.case = TRUE)]
+  if (length(stray.hto) > 0L) {
     stop(sprintf(
       "Lane '%s' has unmapped HTO-like feature(s) remaining in ADT: %s",
-      lane, paste(stray_hto, collapse = ", ")
+      lane, paste(stray.hto, collapse = ", ")
     ))
   }
 
   list(
-    manifest     = manifest,
-    hto_features = manifest$expected_feature_id,
-    adt_features = adt_features
+    manifest.dt  = manifest.dt,
+    hto.features = manifest.dt$expected.feature.id,
+    adt.features = adt.features
   )
 }
 
-#' Harmonize ADT surface protein feature names across batches using exact lookup.
-harmonize_adt_names <- function(adt_names) {
-  if (!is.character(adt_names) || length(adt_names) == 0L || anyNA(adt_names)) {
-    stop("adt_names must be a non-empty character vector without NAs.")
+# ------------------------------------------------------------------------------
+# Harmonize ADT surface protein feature names across batches using exact lookup.
+# ------------------------------------------------------------------------------
+harmonize.adt.names <- function(adt.names) {
+  if (!is.character(adt.names) || length(adt.names) == 0L || anyNA(adt.names)) {
+    stop("adt.names must be a non-empty character vector without NAs.")
   }
-  out <- ifelse(adt_names %in% names(.ADT_ALIAS_MAP), unname(.ADT_ALIAS_MAP[adt_names]), adt_names)
+  out <- ifelse(adt.names %in% names(adt.alias.map), unname(adt.alias.map[adt.names]), adt.names)
   if (anyDuplicated(out) > 0L) {
     dups <- unique(out[duplicated(out)])
     stop(sprintf("Duplicate ADT feature name(s) produced after harmonization: %s", paste(dups, collapse = ", ")))
@@ -257,315 +282,323 @@ harmonize_adt_names <- function(adt_names) {
   out
 }
 
-#' Align raw CellRanger barcodes to Souporcell clusters.tsv by exact barcode match.
-align_souporcell_barcodes <- function(raw_barcodes, soup_df, lane, min_overlap = 0.99) {
-  if (!is.character(raw_barcodes) || length(raw_barcodes) == 0L || anyNA(raw_barcodes)) {
-    stop("raw_barcodes must be a non-empty character vector without NAs.")
+# ------------------------------------------------------------------------------
+# Align raw CellRanger barcodes to Souporcell clusters.tsv by exact barcode match.
+# Preserves exact raw.barcodes order and enforces >= min.overlap (default 99%).
+# Boundary columns expected in soup.dt: barcode, status, assignment.
+# ------------------------------------------------------------------------------
+align.souporcell.barcodes <- function(raw.barcodes, soup.dt, lane, min.overlap = 0.99) {
+  if (!is.character(raw.barcodes) || length(raw.barcodes) == 0L || anyNA(raw.barcodes)) {
+    stop("raw.barcodes must be a non-empty character vector without NAs.")
   }
-  if (anyDuplicated(raw_barcodes) > 0L) {
-    stop(sprintf("Lane '%s' raw_barcodes contains duplicates.", lane))
+  if (anyDuplicated(raw.barcodes) > 0L) {
+    stop(sprintf("Lane '%s' raw.barcodes contains duplicates.", lane))
   }
-  req_cols <- c("barcode", "status", "assignment")
-  if (!is.data.frame(soup_df) || !all(req_cols %in% colnames(soup_df))) {
-    stop(sprintf("soup_df must contain columns: %s", paste(req_cols, collapse = ", ")))
+  # Boundary schema preserved from Souporcell clusters.tsv
+  req.cols <- c("barcode", "status", "assignment")
+  if (!is.data.frame(soup.dt) || !all(req.cols %in% colnames(soup.dt))) {
+    stop(sprintf("soup.dt must contain columns: %s", paste(req.cols, collapse = ", ")))
   }
-  soup_bc <- as.character(soup_df$barcode)
-  if (anyNA(soup_bc) || anyDuplicated(soup_bc) > 0L) {
+  soup.bc <- as.character(soup.dt$barcode)
+  if (anyNA(soup.bc) || anyDuplicated(soup.bc) > 0L) {
     stop(sprintf("Lane '%s' Souporcell clusters.tsv contains NA or duplicate barcodes.", lane))
   }
 
-  overlap_frac <- mean(raw_barcodes %in% soup_bc)
-  if (overlap_frac < min_overlap) {
+  overlap.frac <- mean(raw.barcodes %in% soup.bc)
+  if (overlap.frac < min.overlap) {
     stop(sprintf(
       "Lane '%s' barcode overlap with Souporcell is %.2f%% (< %.1f%% threshold).",
-      lane, 100 * overlap_frac, 100 * min_overlap
+      lane, 100 * overlap.frac, 100 * min.overlap
     ))
   }
 
-  idx <- match(raw_barcodes, soup_bc)
-  s_status <- as.character(soup_df$status[idx])
-  s_assign <- as.character(soup_df$assignment[idx])
-  s_assign_int <- suppressWarnings(as.integer(s_assign))
+  idx <- match(raw.barcodes, soup.bc)
+  s.status <- as.character(soup.dt$status[idx])
+  s.assign <- as.character(soup.dt$assignment[idx])
+  s.assign.int <- suppressWarnings(as.integer(s.assign))
 
-  s_cluster <- ifelse(
-    is.na(s_status), "missing",
-    ifelse(
-      s_status == "singlet" & !is.na(s_assign_int),
-      sprintf("S_%02d", s_assign_int),
-      s_status
-    )
+  s.cluster <- fcase(
+    is.na(s.status),                                   "missing",
+    s.status == "singlet" & !is.na(s.assign.int),      sprintf("S_%02d", s.assign.int),
+    default =                                          s.status
   )
 
-  tibble(
-    raw_barcode         = raw_barcodes,
-    cell_barcode        = paste0(lane, "_", raw_barcodes),
-    soup_status         = ifelse(is.na(s_status), "missing", s_status),
-    soup_assignment_raw = s_assign,
-    soup_cluster        = s_cluster
+  data.table(
+    raw.barcode         = raw.barcodes,
+    cell.barcode        = paste0(lane, "_", raw.barcodes),
+    soup.status         = fcoalesce(s.status, "missing"),
+    soup.assignment.raw = s.assign,
+    soup.cluster        = s.cluster
   )
 }
 
-#' Run exact sequence-standardized HTODemux on active (stained) HTOs in a lane.
-#'
-#' Unstained batch-reference tags (e.g. LN33a/b/c in HBV1_GEMX_T / HBV1_HT_T,
-#' LN58a/b/c in HBV2_T) are retained in `standardized_hto_counts` for full
-#' transparency/audit, but excluded from `HTODemux` unless they meet both
-#' `min_active_max_umi` and `min_active_argmax_cells`. A +1L pseudocount is
-#' added to the active HTOs ONLY if raw HTODemux fails with Seurat's
-#' "Cells with zero counts exist as a cluster" error.
-demux_lane_hto <- function(
-    hto_counts,
-    manifest_df,
-    positive_quantile       = 0.99,
-    min_active_max_umi      = 20L,
-    min_active_argmax_cells = 5L,
+# ------------------------------------------------------------------------------
+# Run exact sequence-standardized HTODemux on active (stained) HTOs in a lane.
+#
+# Why active-only: unstained batch-reference tags (e.g., LN33a/b/c in HBV1_*_T,
+# LN58a/b/c in HBV2_T) have 0 argmax cells. Adding +1L to 0-UMI tags creates
+# false LN singlets. All manifest HTOs are retained in standardized.hto.counts
+# for audit, while HTODemux runs strictly on tags passing both
+# min.active.max.umi and min.active.argmax.cells. A +1L pseudocount is applied
+# ONLY if raw HTODemux throws "Cells with zero counts exist as a cluster".
+# ------------------------------------------------------------------------------
+demux.lane.hto <- function(
+    hto.counts,
+    manifest.dt,
+    positive.quantile       = 0.99,
+    min.active.max.umi      = 20L,
+    min.active.argmax.cells = 5L,
     seed                    = 42L
 ) {
-  req_cols <- c(
-    "lane", "hashtag_id", "hto_sequence", "expected_feature_id",
-    "manifest_sample", "participant_id", "tissue", "ln_replicate", "explicit_visit"
+  req.cols <- c(
+    "lane", "hashtag.id", "hto.sequence", "expected.feature.id",
+    "manifest.sample", "participant.id", "tissue", "ln.replicate", "explicit.visit"
   )
-  if (!is.data.frame(manifest_df) || !all(req_cols %in% colnames(manifest_df))) {
-    stop(sprintf("manifest_df missing required columns: %s", paste(req_cols, collapse = ", ")))
+  if (!is.data.frame(manifest.dt) || !all(req.cols %in% colnames(manifest.dt))) {
+    stop(sprintf("manifest.dt missing required columns: %s", paste(req.cols, collapse = ", ")))
   }
-  if (is.null(rownames(hto_counts)) || is.null(colnames(hto_counts))) {
-    stop("hto_counts must have both rownames and colnames.")
+  if (is.null(rownames(hto.counts)) || is.null(colnames(hto.counts))) {
+    stop("hto.counts must have both rownames and colnames.")
   }
-  if (!setequal(rownames(hto_counts), manifest_df$expected_feature_id)) {
-    stop("rownames(hto_counts) must match manifest_df$expected_feature_id exactly.")
+  manifest.dt <- as.data.table(manifest.dt)
+  if (!setequal(rownames(hto.counts), manifest.dt$expected.feature.id)) {
+    stop("rownames(hto.counts) must match manifest.dt$expected.feature.id exactly.")
   }
 
-  # Reorder strictly to manifest order
-  hto_mat <- as(hto_counts[manifest_df$expected_feature_id, , drop = FALSE], "dgCMatrix")
-  n_cells <- ncol(hto_mat)
-  tot_umi <- as.numeric(Matrix::colSums(hto_mat))
+  # Reorder strictly to manifest row order so Hashtag-01..12 stay aligned
+  hto.mat <- as(hto.counts[manifest.dt$expected.feature.id, , drop = FALSE], "dgCMatrix")
+  n.cells <- ncol(hto.mat)
+  tot.umi <- as.numeric(Matrix::colSums(hto.mat))
 
-  # Per-HTO stain diagnostics (strictly on cells with total HTO UMI > 0)
-  row_totals <- as.numeric(Matrix::rowSums(hto_mat))
-  row_max <- apply(hto_mat, 1, max)
-  row_med <- apply(hto_mat, 1, stats::median)
+  # Per-HTO stain diagnostics (argmax evaluated strictly on cells with total HTO UMI > 0)
+  row.totals <- as.numeric(Matrix::rowSums(hto.mat))
+  row.max <- apply(hto.mat, 1, max)
+  row.med <- apply(hto.mat, 1, stats::median)
 
-  argmax_idx <- rep(NA_integer_, n_cells)
-  nonzero_cells <- which(tot_umi > 0)
-  if (length(nonzero_cells) > 0L) {
-    argmax_idx[nonzero_cells] <- max.col(t(as.matrix(hto_mat[, nonzero_cells, drop = FALSE])), ties.method = "first")
+  argmax.idx <- rep(NA_integer_, n.cells)
+  nonzero.cells <- which(tot.umi > 0)
+  if (length(nonzero.cells) > 0L) {
+    argmax.idx[nonzero.cells] <- max.col(t(as.matrix(hto.mat[, nonzero.cells, drop = FALSE])), ties.method = "first")
   }
-  argmax_counts <- tabulate(argmax_idx[!is.na(argmax_idx)], nbins = nrow(hto_mat))
+  argmax.counts <- tabulate(argmax.idx[!is.na(argmax.idx)], nbins = nrow(hto.mat))
 
-  active_mask <- (row_max >= min_active_max_umi) & (argmax_counts >= min_active_argmax_cells)
-  if (sum(active_mask) < 2L) {
+  active.mask <- (row.max >= min.active.max.umi) & (argmax.counts >= min.active.argmax.cells)
+  if (sum(active.mask) < 2L) {
     stop(sprintf(
-      "Lane '%s' has fewer than 2 active HTOs (max_umi >= %d & n_argmax >= %d).",
-      unique(manifest_df$lane)[1], min_active_max_umi, min_active_argmax_cells
+      "Lane '%s' has fewer than 2 active HTOs (max.umi >= %d & n.argmax >= %d).",
+      unique(manifest.dt$lane)[1], min.active.max.umi, min.active.argmax.cells
     ))
   }
 
   # Standardize full HTO matrix rownames to Hashtag-01..Hashtag-12
-  std_hto_mat <- hto_mat
-  rownames(std_hto_mat) <- manifest_df$hashtag_id
+  std.hto.mat <- hto.mat
+  rownames(std.hto.mat) <- manifest.dt$hashtag.id
 
-  # Subset to active HTOs for HTODemux
-  active_manifest <- manifest_df[active_mask, , drop = FALSE]
-  active_mat <- std_hto_mat[active_mask, , drop = FALSE]
+  # Subset to active (stained) HTOs for HTODemux
+  active.mat <- std.hto.mat[active.mask, , drop = FALSE]
 
-  run_htodemux <- function(counts_mat) {
-    tmp_obj <- suppressWarnings(SeuratObject::CreateSeuratObject(counts = counts_mat, assay = "HTO"))
-    tmp_obj <- Seurat::NormalizeData(
-      tmp_obj,
+  run.htodemux <- function(counts.mat) {
+    tmp.obj <- suppressWarnings(SeuratObject::CreateSeuratObject(counts = counts.mat, assay = "HTO"))
+    tmp.obj <- Seurat::NormalizeData(
+      tmp.obj,
       assay = "HTO",
       normalization.method = "CLR",
       margin = 1,
       verbose = FALSE
     )
     set.seed(seed)
-    Seurat::HTODemux(tmp_obj, assay = "HTO", positive.quantile = positive_quantile, verbose = FALSE)
+    Seurat::HTODemux(tmp.obj, assay = "HTO", positive.quantile = positive.quantile, verbose = FALSE)
   }
 
-  pseudocount_added <- FALSE
-  demux_obj <- tryCatch(
-    run_htodemux(active_mat),
+  pseudocount.added <- FALSE
+  demux.obj <- tryCatch(
+    run.htodemux(active.mat),
     error = function(e) {
       msg <- conditionMessage(e)
       if (grepl("zero counts exist as a cluster", msg, ignore.case = TRUE)) {
-        pseudocount_added <<- TRUE
-        run_htodemux(active_mat + 1L)
+        pseudocount.added <<- TRUE
+        run.htodemux(active.mat + 1L)
       } else {
         stop(e)
       }
     }
   )
 
-  hto_global <- as.character(demux_obj$HTO_classification.global)
-  hto_max_id <- as.character(demux_obj$HTO_maxID)
-  hto_class_raw <- as.character(demux_obj$HTO_classification)
-  hto_margin <- as.numeric(demux_obj$HTO_margin)
+  # Boundary columns preserved from Seurat::HTODemux()
+  hto.global <- as.character(demux.obj$HTO_classification.global)
+  hto.max.id <- as.character(demux.obj$HTO_maxID)
+  hto.class.raw <- as.character(demux.obj$HTO_classification)
+  hto.margin <- as.numeric(demux.obj$HTO_margin)
 
   # Exact lookup map (NEVER substring grep)
-  m_idx <- match(hto_max_id, manifest_df$hashtag_id)
-  if (anyNA(m_idx)) {
-    bad_ids <- unique(hto_max_id[is.na(m_idx)])
-    stop(sprintf("HTODemux returned unexpected HTO_maxID(s): %s", paste(bad_ids, collapse = ", ")))
+  m.idx <- match(hto.max.id, manifest.dt$hashtag.id)
+  if (anyNA(m.idx)) {
+    bad.ids <- unique(hto.max.id[is.na(m.idx)])
+    stop(sprintf("HTODemux returned unexpected HTO_maxID(s): %s", paste(bad.ids, collapse = ", ")))
   }
 
-  is_singlet <- hto_global == "Singlet"
-  argmax_manifest_sample <- ifelse(!is.na(argmax_idx), manifest_df$manifest_sample[argmax_idx], NA_character_)
+  is.singlet <- hto.global == "Singlet"
+  argmax.manifest.sample <- ifelse(!is.na(argmax.idx), manifest.dt$manifest.sample[argmax.idx], NA_character_)
 
-  cell_calls <- tibble(
-    cell_barcode           = colnames(hto_mat),
-    hto_global             = hto_global,
-    hto_max_hashtag_id     = hto_max_id,
-    hto_classification_raw = hto_class_raw,
-    hto_margin             = hto_margin,
-    nCount_HTO_raw         = tot_umi,
-    argmax_manifest_sample = argmax_manifest_sample,
-    manifest_sample        = ifelse(is_singlet, manifest_df$manifest_sample[m_idx], NA_character_),
-    hto_raw_feature_id     = ifelse(is_singlet, manifest_df$expected_feature_id[m_idx], NA_character_),
-    hto_sequence           = ifelse(is_singlet, manifest_df$hto_sequence[m_idx], NA_character_),
-    participant_id         = ifelse(is_singlet, manifest_df$participant_id[m_idx], NA_character_),
-    tissue                 = ifelse(is_singlet, manifest_df$tissue[m_idx], NA_character_),
-    ln_replicate           = ifelse(is_singlet, manifest_df$ln_replicate[m_idx], NA_character_),
-    explicit_visit         = ifelse(is_singlet, manifest_df$explicit_visit[m_idx], NA_character_)
+  cell.calls.dt <- data.table(
+    cell.barcode           = colnames(hto.mat),
+    hto.global             = hto.global,
+    hto.max.hashtag.id     = hto.max.id,
+    hto.classification.raw = hto.class.raw,
+    hto.margin             = hto.margin,
+    n.count.hto.raw        = tot.umi,
+    argmax.manifest.sample = argmax.manifest.sample,
+    manifest.sample        = ifelse(is.singlet, manifest.dt$manifest.sample[m.idx], NA_character_),
+    hto.raw.feature.id     = ifelse(is.singlet, manifest.dt$expected.feature.id[m.idx], NA_character_),
+    hto.sequence           = ifelse(is.singlet, manifest.dt$hto.sequence[m.idx], NA_character_),
+    participant.id         = ifelse(is.singlet, manifest.dt$participant.id[m.idx], NA_character_),
+    tissue                 = ifelse(is.singlet, manifest.dt$tissue[m.idx], NA_character_),
+    ln.replicate           = ifelse(is.singlet, manifest.dt$ln.replicate[m.idx], NA_character_),
+    explicit.visit         = ifelse(is.singlet, manifest.dt$explicit.visit[m.idx], NA_character_)
   )
 
-  singlet_counts <- vapply(manifest_df$hashtag_id, function(hid) {
-    sum(is_singlet & hto_max_id == hid)
+  singlet.counts <- vapply(manifest.dt$hashtag.id, function(hid) {
+    sum(is.singlet & hto.max.id == hid)
   }, integer(1))
 
-  tag_audit <- manifest_df %>%
-    select(
-      lane, hashtag_id, hto_sequence, expected_feature_id,
-      manifest_sample, participant_id, tissue
-    ) %>%
-    mutate(
-      total_umi         = row_totals,
-      max_umi           = row_max,
-      median_umi        = row_med,
-      n_argmax_cells    = as.integer(argmax_counts),
-      included_in_demux = as.logical(active_mask),
-      pseudocount_added = pseudocount_added,
-      n_called_singlets = as.integer(singlet_counts)
-    )
+  tag.audit.dt <- manifest.dt[, .(
+    lane, hashtag.id, hto.sequence, expected.feature.id,
+    manifest.sample, participant.id, tissue
+  )]
+  tag.audit.dt[, `:=`(
+    total.umi         = row.totals,
+    max.umi           = row.max,
+    median.umi        = row.med,
+    n.argmax.cells    = as.integer(argmax.counts),
+    included.in.demux = as.logical(active.mask),
+    pseudocount.added = pseudocount.added,
+    n.called.singlets = as.integer(singlet.counts)
+  )]
 
   list(
-    standardized_hto_counts = std_hto_mat,
-    cell_calls              = cell_calls,
-    tag_audit               = tag_audit
+    standardized.hto.counts = std.hto.mat,
+    cell.calls.dt           = cell.calls.dt,
+    tag.audit.dt            = tag.audit.dt
   )
 }
 
-#' Cross-validate HTO singlet calls against Souporcell genetic SNP clusters.
-#'
-#' Computes:
-#'   - Full contingency table (HTO singlets + HTO_Doublet + HTO_Negative) x soup_cluster
-#'   - Per-HTO dominant SNP cluster & purity %
-#'   - Shared SNP-cluster audit note (distinguishing same-donor PBMC+LN sharing
-#'     vs Souporcell k-cluster under-split like HBV1_GEMX_T S_02)
-#'   - Per-cell boolean vector `hto_soup_concordant`
-compute_hto_souporcell_concordance <- function(cell_df, lane, min_purity_pct = 90) {
-  req_cols <- c(
-    "hto_global", "hto_max_hashtag_id", "manifest_sample",
-    "participant_id", "tissue", "soup_status", "soup_cluster"
+# ------------------------------------------------------------------------------
+# Cross-validate HTO singlet calls against Souporcell genetic SNP clusters.
+# Returns:
+#   - contingency.dt: HTO call x Souporcell cluster counts
+#   - purity.dt: per-HTO dominant SNP cluster, purity %, and under-split audit
+#   - hto.soup.concordant: per-cell logical vector matching input row order
+# ------------------------------------------------------------------------------
+compute.hto.souporcell.concordance <- function(cell.dt, lane, min.purity.pct = 90) {
+  req.cols <- c(
+    "hto.global", "hto.max.hashtag.id", "manifest.sample",
+    "participant.id", "tissue", "soup.status", "soup.cluster"
   )
-  if (!is.data.frame(cell_df) || !all(req_cols %in% colnames(cell_df))) {
-    stop(sprintf("cell_df missing required columns: %s", paste(req_cols, collapse = ", ")))
+  if (!is.data.frame(cell.dt) || !all(req.cols %in% colnames(cell.dt))) {
+    stop(sprintf("cell.dt missing required columns: %s", paste(req.cols, collapse = ", ")))
   }
 
-  hto_display <- ifelse(
-    cell_df$hto_global == "Singlet",
-    paste0(cell_df$hto_max_hashtag_id, " (", cell_df$manifest_sample, ")"),
-    paste0("HTO_", cell_df$hto_global)
+  dt <- as.data.table(cell.dt)
+  hto.display <- ifelse(
+    dt$hto.global == "Singlet",
+    paste0(dt$hto.max.hashtag.id, " (", dt$manifest.sample, ")"),
+    paste0("HTO_", dt$hto.global)
   )
 
-  # Full contingency table
-  cont_mat <- table(hto_display, cell_df$soup_cluster, useNA = "ifany")
-  contingency_tbl <- as.data.frame.matrix(cont_mat) %>%
-    rownames_to_column("hto_call") %>%
-    as_tibble()
+  # Full contingency table preserving all Souporcell clusters/statuses
+  cont.mat <- table(hto.display, dt$soup.cluster, useNA = "ifany")
+  contingency.dt <- as.data.table(as.data.frame.matrix(cont.mat), keep.rownames = "hto.call")
 
   # Per-HTO purity summary (HTO singlets only)
-  sing_df <- cell_df %>% filter(hto_global == "Singlet")
-  n_unique_soup_clusters <- length(unique(sing_df$soup_cluster[sing_df$soup_status == "singlet"]))
-  n_active_donors <- length(unique(sing_df$participant_id[!is.na(sing_df$participant_id)]))
+  sing.dt <- dt[hto.global == "Singlet"]
+  n.unique.soup.clusters <- uniqueN(sing.dt[soup.status == "singlet", soup.cluster])
+  n.active.donors <- uniqueN(sing.dt[!is.na(participant.id), participant.id])
 
-  purity_tbl <- sing_df %>%
-    group_by(hto_max_hashtag_id, manifest_sample, participant_id, tissue) %>%
-    summarise(
-      n_hto_singlet     = n(),
-      n_soup_doublet    = sum(soup_status == "doublet"),
-      n_soup_unassigned = sum(soup_status == "unassigned"),
-      n_both_singlet    = sum(soup_status == "singlet"),
-      dominant_soup_cluster = {
-        sc <- soup_cluster[soup_status == "singlet"]
-        if (length(sc) == 0L) NA_character_ else names(which.max(table(sc)))
-      },
-      n_concordant = {
-        sc <- soup_cluster[soup_status == "singlet"]
-        if (length(sc) == 0L) 0L else as.integer(max(table(sc)))
-      },
-      .groups = "drop"
-    ) %>%
-    mutate(
-      lane = lane,
-      purity_pct = ifelse(n_both_singlet > 0L, round(100 * n_concordant / n_both_singlet, 2), NA_real_)
-    ) %>%
-    group_by(dominant_soup_cluster) %>%
-    mutate(
-      n_htos_sharing_cluster   = sum(!is.na(dominant_soup_cluster)),
-      n_donors_sharing_cluster = n_distinct(participant_id[!is.na(dominant_soup_cluster)])
-    ) %>%
-    ungroup() %>%
-    mutate(
-      shared_cluster_note = case_when(
-        is.na(dominant_soup_cluster) ~ "No Souporcell singlets",
-        n_htos_sharing_cluster == 1L ~ "Unique 1-to-1 cluster",
-        n_donors_sharing_cluster == 1L ~ "Expected: same genetic donor across tissues/replicates",
-        n_unique_soup_clusters < n_active_donors ~ "Souporcell k-cluster under-split (merged donors into 1 SNP cluster; verify paired lane)",
-        TRUE ~ "WARNING: unexpected shared SNP cluster"
-      ),
-      concordance_pass = !is.na(purity_pct) & purity_pct >= min_purity_pct
-    ) %>%
-    arrange(hto_max_hashtag_id) %>%
-    select(
-      lane, hto_max_hashtag_id, manifest_sample, participant_id, tissue,
-      n_hto_singlet, n_soup_doublet, n_soup_unassigned, n_both_singlet,
-      dominant_soup_cluster, n_concordant, purity_pct, concordance_pass,
-      shared_cluster_note
-    )
+  purity.dt <- sing.dt[, .(
+    n.hto.singlet     = .N,
+    n.soup.doublet    = sum(soup.status == "doublet"),
+    n.soup.unassigned = sum(soup.status == "unassigned"),
+    n.both.singlet    = sum(soup.status == "singlet"),
+    dominant.soup.cluster = {
+      sc <- soup.cluster[soup.status == "singlet"]
+      if (length(sc) == 0L) NA_character_ else names(which.max(table(sc)))
+    },
+    n.concordant = {
+      sc <- soup.cluster[soup.status == "singlet"]
+      if (length(sc) == 0L) 0L else as.integer(max(table(sc)))
+    }
+  ), by = .(hto.max.hashtag.id, manifest.sample, participant.id, tissue)]
 
-  # Map each cell to its HTO's dominant SNP cluster
-  dom_map <- stats::setNames(purity_tbl$dominant_soup_cluster, purity_tbl$hto_max_hashtag_id)
-  expected_cluster <- unname(dom_map[cell_df$hto_max_hashtag_id])
-  hto_soup_concordant <- (
-    cell_df$hto_global == "Singlet" &
-      cell_df$soup_status == "singlet" &
-      !is.na(expected_cluster) &
-      cell_df$soup_cluster == expected_cluster
+  purity.dt[, `:=`(
+    lane       = lane,
+    purity.pct = ifelse(n.both.singlet > 0L, round(100 * n.concordant / n.both.singlet, 2), NA_real_)
+  )]
+
+  # Flag SNP clusters shared by multiple HTOs (expected for same-donor PBMC+LN
+  # vs Souporcell k-cluster under-split such as HBV1_GEMX_T S_02)
+  purity.dt[, `:=`(
+    n.htos.sharing.cluster   = sum(!is.na(dominant.soup.cluster)),
+    n.donors.sharing.cluster = uniqueN(participant.id[!is.na(participant.id)])
+  ), by = dominant.soup.cluster]
+
+  purity.dt[, `:=`(
+    shared.cluster.note = fcase(
+      is.na(dominant.soup.cluster),                "No Souporcell singlets",
+      n.htos.sharing.cluster == 1L,                "Unique 1-to-1 cluster",
+      n.donors.sharing.cluster == 1L,              "Expected: same genetic donor across tissues/replicates",
+      n.unique.soup.clusters < n.active.donors,    "Souporcell k-cluster under-split (merged donors into 1 SNP cluster; verify paired lane)",
+      default =                                    "WARNING: unexpected shared SNP cluster"
+    ),
+    concordance.pass = !is.na(purity.pct) & purity.pct >= min.purity.pct
+  )]
+
+  setorder(purity.dt, hto.max.hashtag.id)
+  purity.dt <- purity.dt[, .(
+    lane, hto.max.hashtag.id, manifest.sample, participant.id, tissue,
+    n.hto.singlet, n.soup.doublet, n.soup.unassigned, n.both.singlet,
+    dominant.soup.cluster, n.concordant, purity.pct, concordance.pass,
+    shared.cluster.note
+  )]
+
+  # Map each cell back to its HTO's dominant SNP cluster in exact input order
+  dom.map <- stats::setNames(purity.dt$dominant.soup.cluster, purity.dt$hto.max.hashtag.id)
+  expected.cluster <- unname(dom.map[dt$hto.max.hashtag.id])
+  hto.soup.concordant <- (
+    dt$hto.global == "Singlet" &
+      dt$soup.status == "singlet" &
+      !is.na(expected.cluster) &
+      dt$soup.cluster == expected.cluster
   )
 
   list(
-    contingency_tbl     = contingency_tbl,
-    purity_tbl          = purity_tbl,
-    hto_soup_concordant = hto_soup_concordant
+    contingency.dt      = contingency.dt,
+    purity.dt           = purity.dt,
+    hto.soup.concordant = hto.soup.concordant
   )
 }
 
-#' Combine 10x VDJ TCR contigs using scRepertoire and align to Seurat cell barcodes.
-parse_tcr_clonotypes <- function(contig_df, lane, target_cell_barcodes) {
-  if (!is.data.frame(contig_df) || nrow(contig_df) == 0L) {
-    stop("contig_df must be a non-empty data.frame.")
+# ------------------------------------------------------------------------------
+# Combine 10x VDJ TCR contigs using scRepertoire and align to Seurat barcodes.
+# Preserves exact scRepertoire output columns CTgene/CTnt/CTaa/CTstrict at the
+# package boundary, and restores exact target.cell.barcodes row order.
+# ------------------------------------------------------------------------------
+parse.tcr.clonotypes <- function(contig.dt, lane, target.cell.barcodes) {
+  if (!is.data.frame(contig.dt) || nrow(contig.dt) == 0L) {
+    stop("contig.dt must be a non-empty data.frame/data.table.")
   }
-  if (!is.character(target_cell_barcodes) || length(target_cell_barcodes) == 0L) {
-    stop("target_cell_barcodes must be a non-empty character vector.")
+  if (!is.character(target.cell.barcodes) || length(target.cell.barcodes) == 0L) {
+    stop("target.cell.barcodes must be a non-empty character vector.")
   }
 
-  # Some CellRanger outputs (e.g., FACS / MACS) include an extra 'sample' column
+  # Some CellRanger outputs (FACS / MACS) include an extra 'sample' column
   # that causes scRepertoire::combineTCR() to silently return 0 rows.
-  if ("sample" %in% colnames(contig_df)) {
-    contig_df <- contig_df[, setdiff(colnames(contig_df), "sample"), drop = FALSE]
+  contig.df <- as.data.frame(contig.dt)
+  if ("sample" %in% colnames(contig.df)) {
+    contig.df <- contig.df[, setdiff(colnames(contig.df), "sample"), drop = FALSE]
   }
 
   combined <- scRepertoire::combineTCR(
-    list(contig_df),
+    list(contig.df),
     samples     = lane,
     removeNA    = FALSE,
     removeMulti = FALSE,
@@ -576,110 +609,133 @@ parse_tcr_clonotypes <- function(contig_df, lane, target_cell_barcodes) {
     stop(sprintf("scRepertoire::combineTCR() returned 0 rows for lane '%s'.", lane))
   }
 
-  tcr_tbl <- as_tibble(combined) %>%
-    distinct(barcode, .keep_all = TRUE)
+  tcr.dt <- unique(as.data.table(combined), by = "barcode")
 
   # Verify expected "<LANE>_<RAW_BARCODE>" prefix from combineTCR
-  expected_prefix <- paste0(lane, "_")
-  if (!all(startsWith(tcr_tbl$barcode, expected_prefix))) {
+  expected.prefix <- paste0(lane, "_")
+  if (!all(startsWith(tcr.dt$barcode, expected.prefix))) {
     stop(sprintf(
       "combineTCR barcodes do not all start with expected prefix '%s'.",
-      expected_prefix
+      expected.prefix
     ))
   }
 
-  # Split CTaa ("TRA_TRB") cleanly into alpha/beta CDR3 amino acid sequences
-  clean_chain <- function(v) {
+  clean.chain <- function(v) {
     v <- trimws(as.character(v))
     ifelse(is.na(v) | v == "" | v == "NA", NA_character_, v)
   }
-  split_ctaa <- str_split_fixed(coalesce(as.character(tcr_tbl$CTaa), ""), "_", 2)
-  tra_aa <- clean_chain(split_ctaa[, 1])
-  trb_aa <- clean_chain(split_ctaa[, 2])
-  trb_primary <- ifelse(is.na(trb_aa), NA_character_, sub(";.*$", "", trb_aa))
 
-  tcr_clean <- tibble(
-    cell_barcode       = as.character(tcr_tbl$barcode),
-    CTgene             = clean_chain(tcr_tbl$CTgene),
-    CTnt               = clean_chain(tcr_tbl$CTnt),
-    CTaa               = clean_chain(tcr_tbl$CTaa),
-    CTstrict           = clean_chain(tcr_tbl$CTstrict),
-    TRA_cdr3_aa        = tra_aa,
-    TRB_cdr3_aa        = trb_aa,
-    TRB_cdr3_aa_primary = trb_primary
+  # Split CTaa ("TRA_TRB") cleanly into alpha/beta CDR3 amino acid sequences
+  split.ctaa <- str_split_fixed(fcoalesce(as.character(tcr.dt$CTaa), ""), "_", 2)
+  tra.aa <- clean.chain(split.ctaa[, 1])
+  trb.aa <- clean.chain(split.ctaa[, 2])
+  trb.primary <- ifelse(is.na(trb.aa), NA_character_, sub(";.*$", "", trb.aa))
+
+  # Preserve scRepertoire boundary columns CTgene, CTnt, CTaa, CTstrict
+  tcr.clean.dt <- data.table(
+    cell.barcode        = as.character(tcr.dt$barcode),
+    CTgene              = clean.chain(tcr.dt$CTgene),
+    CTnt                = clean.chain(tcr.dt$CTnt),
+    CTaa                = clean.chain(tcr.dt$CTaa),
+    CTstrict            = clean.chain(tcr.dt$CTstrict),
+    tra.cdr3.aa         = tra.aa,
+    trb.cdr3.aa         = trb.aa,
+    trb.cdr3.aa.primary = trb.primary
   )
 
-  tibble(cell_barcode = target_cell_barcodes) %>%
-    left_join(tcr_clean, by = "cell_barcode") %>%
-    mutate(has_tcr = !is.na(CTaa))
+  # Left-join onto target cell barcodes and explicitly restore exact order
+  out.dt <- merge(
+    data.table(cell.barcode = target.cell.barcodes),
+    tcr.clean.dt,
+    by    = "cell.barcode",
+    all.x = TRUE,
+    sort  = FALSE
+  )
+  out.dt <- out.dt[match(target.cell.barcodes, cell.barcode)]
+  out.dt[, has.tcr := !is.na(CTaa)]
+  stopifnot(identical(out.dt$cell.barcode, target.cell.barcodes))
+  out.dt
 }
 
-#' Build canonical participant-level and (participant, visit) serology lookup tables
-#' preserving all three study arms (HBVnaive-Alum, HBVimmune-Alum, HBVnaive-CpG).
-build_participant_clinical_lookup <- function(elisa_df, modality_df) {
-  req_elisa <- c("Participant", "Visit", "elisa.HBsAb", "Study.arm")
-  if (!is.data.frame(elisa_df) || !all(req_elisa %in% colnames(elisa_df))) {
-    stop(sprintf("elisa_df missing required columns: %s", paste(req_elisa, collapse = ", ")))
+# ------------------------------------------------------------------------------
+# Build canonical participant-level and (participant, visit) serology lookups,
+# preserving all three study arms (HBVnaive-Alum, HBVimmune-Alum, HBVnaive-CpG).
+# Boundary schemas preserved on input:
+#   - elisa.dt: Participant, Visit, elisa.HBsAb, Study.arm
+#   - modality.dt: participant_id, study_arm, status_enrollment, age,
+#                  age_group_50, sex, bmi, elisa_final, hbsab_response_cat
+# ------------------------------------------------------------------------------
+build.participant.clinical.lookup <- function(elisa.dt, modality.dt) {
+  req.elisa <- c("Participant", "Visit", "elisa.HBsAb", "Study.arm")
+  if (!is.data.frame(elisa.dt) || !all(req.elisa %in% colnames(elisa.dt))) {
+    stop(sprintf("elisa.dt missing required columns: %s", paste(req.elisa, collapse = ", ")))
   }
-  req_mod <- c("participant_id", "study_arm", "age", "age_group_50", "sex", "bmi", "elisa_final", "hbsab_response_cat")
-  if (!is.data.frame(modality_df) || !all(req_mod %in% colnames(modality_df))) {
-    stop(sprintf("modality_df missing required columns: %s", paste(req_mod, collapse = ", ")))
+  req.mod <- c("participant_id", "study_arm", "age", "age_group_50", "sex", "bmi", "elisa_final", "hbsab_response_cat")
+  if (!is.data.frame(modality.dt) || !all(req.mod %in% colnames(modality.dt))) {
+    stop(sprintf("modality.dt missing required columns: %s", paste(req.mod, collapse = ", ")))
   }
 
-  # Participant-level table (1 row per participant_id)
-  participants <- modality_df %>%
-    mutate(
-      participant_id = normalize_scrna_participant_id(participant_id),
-      Study.arm = factor(as.character(study_arm), levels = .STUDY_ARM_LEVELS),
-      hbsab_over100 = factor(
-        case_when(
-          is.na(elisa_final)  ~ NA_character_,
-          elisa_final >= 100  ~ "Over100",
-          TRUE                ~ "Under100"
-        ),
-        levels = c("Over100", "Under100")
-      )
-    ) %>%
-    rename(
-      StatusAtEnrollment = status_enrollment,
-      Age                = age,
-      AgeSplit50         = age_group_50,
-      Sex                = sex,
-      BMI                = bmi
-    ) %>%
-    select(any_of(c(
-      "participant_id", "Study.arm", "StatusAtEnrollment", "Age", "AgeSplit50",
-      "Sex", "BMI", "elisa_v1w0", "elisa_final_visit", "elisa_final",
-      "hbsab_response_cat", "hbsab_over100",
-      "hla_typed", "drb1_0101", "drb1_0102", "drb1_0701", "hla_drb1_alleles"
-    ))) %>%
-    distinct(participant_id, .keep_all = TRUE)
+  mod.dt <- copy(as.data.table(modality.dt))
+  # Map external underscore schema from master_participant_modality_matrix.csv
+  # to working period-separated columns immediately after import.
+  participants.dt <- data.table(
+    participant.id     = normalize.scrna.participant.id(mod.dt$participant_id),
+    study.arm          = factor(as.character(mod.dt$study_arm), levels = study.arm.levels),
+    status.enrollment  = if ("status_enrollment" %in% names(mod.dt)) mod.dt$status_enrollment else NA_character_,
+    age                = mod.dt$age,
+    age.split.50       = mod.dt$age_group_50,
+    sex                = mod.dt$sex,
+    bmi                = mod.dt$bmi,
+    elisa.v1w0         = if ("elisa_v1w0" %in% names(mod.dt)) mod.dt$elisa_v1w0 else NA_real_,
+    elisa.final.visit  = if ("elisa_final_visit" %in% names(mod.dt)) mod.dt$elisa_final_visit else NA_character_,
+    elisa.final        = mod.dt$elisa_final,
+    hbsab.response.cat = mod.dt$hbsab_response_cat,
+    hbsab.over100      = factor(
+      fcase(
+        is.na(mod.dt$elisa_final), NA_character_,
+        mod.dt$elisa_final >= 100, "Over100",
+        default =                  "Under100"
+      ),
+      levels = c("Over100", "Under100")
+    ),
+    hla.typed          = if ("hla_typed" %in% names(mod.dt)) mod.dt$hla_typed else NA,
+    drb1.0101          = if ("drb1_0101" %in% names(mod.dt)) mod.dt$drb1_0101 else NA,
+    drb1.0102          = if ("drb1_0102" %in% names(mod.dt)) mod.dt$drb1_0102 else NA,
+    drb1.0701          = if ("drb1_0701" %in% names(mod.dt)) mod.dt$drb1_0701 else NA,
+    hla.drb1.alleles   = if ("hla_drb1_alleles" %in% names(mod.dt)) mod.dt$hla_drb1_alleles else NA_character_
+  )
+  participants.dt <- unique(participants.dt, by = "participant.id")
 
-  # Visit-level ELISA lookup
-  visit_elisa <- elisa_df %>%
-    mutate(
-      participant_id = normalize_scrna_participant_id(Participant),
-      visit_clean    = tolower(trimws(as.character(Visit)))
-    ) %>%
-    filter(!is.na(participant_id), !is.na(visit_clean), !is.na(elisa.HBsAb)) %>%
-    group_by(participant_id, visit_clean) %>%
-    summarise(elisa_at_sample_visit = dplyr::first(elisa.HBsAb), .groups = "drop")
+  # Visit-level ELISA lookup (first non-NA measurement per participant x visit)
+  el.dt <- copy(as.data.table(elisa.dt))
+  el.dt[, `:=`(
+    participant.id = normalize.scrna.participant.id(Participant),
+    visit.clean    = tolower(trimws(as.character(Visit)))
+  )]
+  visit.elisa.dt <- el.dt[
+    !is.na(participant.id) & !is.na(visit.clean) & !is.na(elisa.HBsAb),
+    .(elisa.at.sample.visit = elisa.HBsAb[1L]),
+    by = .(participant.id, visit.clean)
+  ]
 
   list(
-    participants = participants,
-    visit_elisa  = visit_elisa
+    participants.dt = participants.dt,
+    visit.elisa.dt  = visit.elisa.dt
   )
 }
 
-#' Resolve canonical sample_visit for each cell given tissue, explicit_visit, and Study.arm.
-resolve_sample_visit <- function(tissue, explicit_visit, study_arm) {
-  arm_chr <- as.character(study_arm)
-  case_when(
-    tissue == "LN" ~ "ln_bx",
-    !is.na(explicit_visit) & nzchar(explicit_visit) ~ tolower(explicit_visit),
-    arm_chr == "HBVimmune-Alum" ~ "v1w1",
-    arm_chr == "HBVnaive-Alum"  ~ "v3w1",
-    arm_chr == "HBVnaive-CpG"   ~ "v2w1",
-    TRUE ~ NA_character_
+# ------------------------------------------------------------------------------
+# Resolve canonical sample.visit for each cell from tissue, explicit.visit,
+# and study.arm (PBMC HBVnaive-Alum -> v3w1, HBVimmune-Alum -> v1w1, CpG -> v2w1).
+# ------------------------------------------------------------------------------
+resolve.sample.visit <- function(tissue, explicit.visit, study.arm) {
+  arm.chr <- as.character(study.arm)
+  fcase(
+    tissue == "LN",                                "ln_bx",
+    !is.na(explicit.visit) & nzchar(explicit.visit), tolower(explicit.visit),
+    arm.chr == "HBVimmune-Alum",                   "v1w1",
+    arm.chr == "HBVnaive-Alum",                    "v3w1",
+    arm.chr == "HBVnaive-CpG",                     "v2w1",
+    default =                                      NA_character_
   )
 }
